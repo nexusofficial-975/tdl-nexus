@@ -180,6 +180,7 @@ button, pick a folder, and the terminal starts the job:
 
 ## Documentation
 
+- **Website:** https://nexusofficial-975.github.io/tdl-nexus/ — install guide, FAQ and demo
 - [INSTALLATION.md](INSTALLATION.md) — setup, overrides, uninstall, troubleshooting
 - [DEPENDENCIES.md](DEPENDENCIES.md) — required vs optional tools
 - [CHANGELOG.md](CHANGELOG.md) — version history

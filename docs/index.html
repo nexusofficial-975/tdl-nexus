@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terminal Downloader CLI for Video, Audio &amp; Anime | TDL NEXUS</title>
+<meta name="description" content="TDL NEXUS is a terminal downloader that saves YouTube videos, MP3s, captions, anime episodes and direct files into a tidy library. One Bash script, curl-only core.">
+<link rel="canonical" href="https://nexusofficial-975.github.io/tdl-nexus/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="TDL NEXUS — Terminal Downloader CLI">
+<meta property="og:description" content="One Bash script. Every download. Paste a link, get a tidy library of video, audio, subtitles and files.">
+<meta property="og:url" content="https://nexusofficial-975.github.io/tdl-nexus/">
+<meta property="og:image" content="https://raw.githubusercontent.com/nexusofficial-975/tdl-nexus/main/docs/screenshots/02-menu.png">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "TDL NEXUS",
+  "alternateName": "Terminal Downloader NEXUS Edition",
+  "applicationCategory": "UtilitiesApplication",
+  "operatingSystem": "Linux, macOS",
+  "softwareVersion": "3.0.0",
+  "url": "https://nexusofficial-975.github.io/tdl-nexus/",
+  "description": "A terminal downloader for YouTube videos, Instagram reels, anime streams, audio, subtitles and direct files. One Bash script, curl-only core.",
+  "image": "https://raw.githubusercontent.com/nexusofficial-975/tdl-nexus/main/docs/screenshots/02-menu.png",
+  "author": {
+    "@type": "Person",
+    "name": "NEXUS",
+    "url": "https://github.com/nexusofficial-975"
+  },
+  "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "USD"
+  },
+  "downloadUrl": "https://github.com/nexusofficial-975/tdl-nexus/releases/tag/v3.0.0",
+  "sameAs": [
+    "https://github.com/nexusofficial-975/tdl-nexus"
+  ]
+}
+</script>
+<style>
+  :root { color-scheme: dark; --bg:#0d1117; --card:#161b22; --fg:#c9d1d9; --muted:#8b949e; --gold:#f0b429; --green:#3fb950; }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  header, main, footer { max-width:860px; margin:auto; padding:0 20px }
+  header { display:flex; justify-content:space-between; align-items:center; padding-top:24px; font-size:14px }
+  header a { color:var(--muted); text-decoration:none }
+  .kicker { color:var(--gold); font-size:12px; letter-spacing:.12em; text-transform:uppercase }
+  h1 { font-size:clamp(28px,5vw,46px); line-height:1.15; margin:12px 0 16px }
+  h2 { margin-top:48px; font-size:24px; border-bottom:1px solid #30363d; padding-bottom:8px }
+  .lead { font-size:18px; color:var(--muted); max-width:640px }
+  .cta { display:flex; gap:12px; flex-wrap:wrap; margin:28px 0 }
+  .cta a, .btn { background:var(--gold); color:#111; padding:10px 18px; border-radius:8px; text-decoration:none; font-weight:700 }
+  .cta a.alt { background:transparent; color:var(--fg); border:1px solid #30363d }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px }
+  .card { background:var(--card); border:1px solid #30363d; border-radius:10px; padding:16px 18px }
+  .card h3 { margin:0 0 6px; font-size:16px; color:var(--gold) }
+  .card p { margin:0; color:var(--muted); font-size:14px }
+  pre { background:var(--card); border:1px solid #30363d; border-radius:10px; padding:16px; overflow-x:auto; font-size:14px }
+  code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace }
+  .ok { color:var(--green) }
+  a { color:#58a6ff }
+  footer { margin:64px auto 32px; color:var(--muted); font-size:13px; border-top:1px solid #30363d; padding-top:20px }
+  video { max-width:100%; border-radius:10px; border:1px solid #30363d }
+</style>
+</head>
+<body>
+<header>
+  <strong>TDL NEXUS</strong>
+  <a href="https://github.com/nexusofficial-975/tdl-nexus">GitHub →</a>
+</header>
+<main>
+  <section class="hero">
+    <p class="kicker">Terminal Downloader · NEXUS Edition · v3.0.0</p>
+    <h1>Terminal Downloader for Videos, Audio, Anime &amp; Files</h1>
+    <p class="lead">TDL NEXUS turns a pasted link into an organised file. One Bash script, curl as its only hard requirement, and a dated library under <code>~/TDL</code>.</p>
+    <div class="cta">
+      <a href="#install">Install in one line</a>
+      <a class="alt" href="https://github.com/nexusofficial-975/tdl-nexus">Read the docs</a>
+    </div>
+  </section>
+
+  <section id="features">
+    <h2>What it downloads</h2>
+    <div class="grid">
+      <div class="card"><h3>Video sites</h3><p>YouTube, Instagram, TikTok, X, Facebook, SoundCloud and every site yt-dlp supports.</p></div>
+      <div class="card"><h3>Audio &amp; subtitles</h3><p>MP3 with bitrate control, dubbed tracks, SRT/VTT captions, local Whisper fallback.</p></div>
+      <div class="card"><h3>Anime streams</h3><p>m3u8/mp4 discovery, obfuscated-player decoding, parallel HLS, <code>epN.mp4</code> numbering.</p></div>
+      <div class="card"><h3>Direct files &amp; pages</h3><p>Resume-aware downloads, plus page scraping when you only have a site link.</p></div>
+      <div class="card"><h3>Browser → terminal</h3><p><code>tdl --receive</code> and a userscript hand links from your browser to the shell.</p></div>
+      <div class="card"><h3>Gemini extras</h3><p>Optional lyrics and subtitle translation with a private, locally stored API key.</p></div>
+    </div>
+  </section>
+
+  <section id="install">
+    <h2>Install the terminal downloader</h2>
+    <pre><code>curl -fsSL https://raw.githubusercontent.com/nexusofficial-975/tdl-nexus/main/setup.sh | bash</code></pre>
+    <p class="lead">Add <code>--with-deps</code> to install optional tools too. Then run <code>tdl --help</code> or <code>tdl &lt;url&gt;</code>.</p>
+    <p><a href="https://github.com/nexusofficial-975/tdl-nexus/blob/main/INSTALLATION.md">Full installation guide →</a> ·
+       <a href="https://github.com/nexusofficial-975/tdl-nexus/blob/main/DEPENDENCIES.md">Required vs optional tools →</a></p>
+  </section>
+
+  <section id="demo">
+    <h2>See it in action</h2>
+    <video src="demo/tdl-nexus-demo.mp4" controls width="360" preload="metadata"></video>
+    <p><a href="demo/tdl-nexus-demo.mp4">Download the 42-second demo (40 MB)</a></p>
+  </section>
+
+  <section id="faq">
+    <h2>Common questions</h2>
+    <div class="card"><h3>Does it need a GUI?</h3><p>No. It is a command-line tool; playback uses mpv, VLC or ffplay if installed.</p></div>
+    <div class="card"><h3>What is required?</h3><p>Only <span class="ok">curl</span>. yt-dlp, ffmpeg, aria2c, Whisper and Gemini are optional and detected automatically.</p></div>
+    <div class="card"><h3>Where do files go?</h3><p>Into <code>~/TDL</code> by default; override with <code>--here</code>, <code>--dir</code> or <code>TDL_BASE</code>.</p></div>
+    <div class="card"><h3>How do updates work?</h3><p>Once a day, interactive runs offer a checksum-verified self-update from the latest release.</p></div>
+  </section>
+</main>
+<footer>
+  MIT licensed · <a href="https://github.com/nexusofficial-975/tdl-nexus/releases/tag/v3.0.0">v3.0.0 release</a> ·
+  <a href="https://github.com/nexusofficial-975/tdl-nexus">Source on GitHub</a> ·
+  <a href="sitemap.xml">Sitemap</a>
+</footer>
+</body>
+</html>

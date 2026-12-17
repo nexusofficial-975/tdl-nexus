@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://nexusofficial-975.github.io/tdl-nexus/sitemap.xml
