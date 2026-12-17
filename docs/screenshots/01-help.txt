@@ -1,0 +1,114 @@
+TDL NEXUS - terminal downloader into current folder
+
+Usage:
+  tdl                           asks first: YouTube / Instagram / Files,
+                                then takes the link
+  tdl --file URL                OLD style: direct download link straight
+                                to disk, no questions asked
+  Library (auto-created): ~/TDL/{YouTube,Instagram}/{single,bulk}/
+    videos/bundles land as dated folders: 2026-09-27 Caption [id]/
+    (newest first). TDL_BASE=/path changes root, TDL_BASE="" disables.
+    Existing loose files are auto-migrated into single/ on first run.
+  tdl --here URL                save in THIS folder, not the library
+  tdl URL                     auto: YT video/short, Insta reel/post,
+                              TikTok, X, FB, SoundCloud, or direct
+                              mp3/mp4/jpg/png/zip/pdf — then ASKS quality
+  tdl -q 720 URL              video quality: 144/240/360/480/720/1080/
+                              1440/2160/4k/best/worst (also: 720p, best)
+  tdl --audio-lang hi URL     dubbed track: list with l at prompt, or
+                              pass hi/en/es… (video + audio + stream)
+  tdl -a URL                  audio only -> mp3, asks bitrate
+  tdl -a -q 192k URL          audio bitrate directly: 64k/96k/128k/192k/
+                              256k/320k/best
+  tdl -i URL / --insta URL    instagram reel/post/carousel/story
+                              (images = original quality, video = asks)
+  tdl --hive URL / --instahive URL
+                              instagram via InstaHive/instaloader login
+                              (private posts, yt-dlp says login required)
+  tdl --hive --hive-user myname URL
+                              non-interactive hive login user
+                              (password via prompt or $INSTAHIVE_PASSWORD)
+  tdl --page URL / --site URL / --scrape URL
+                              NO direct link? give SITE/PAGE link:
+                              finds zip/pdf/mp3/mp4/jpg/etc on that
+                              page, you pick number(s) to download
+  tdl --page --all URL        download ALL files found on page
+  tdl --page --ext zip,pdf URL  only show zip/pdf on that page
+  tdl --bulk URL [URL...]       bulk download multiple links (YouTube, Instagram,
+                                stream pages — every mode except Files)
+                                interactive mode: pick option 1/2/4 then "2) Bulk"
+  tdl --linksite URL / --stream URL / --anime URL
+                              link/anime STREAM page (hianimes, etc.):
+                              scrapes embedded m3u8/mp4/iframe streams,
+                              you pick number(s) to download (m3u8 via ffmpeg)
+  tdl --linksite --all URL    download ALL streams found on page
+  tdl --receive               start local HTTP receiver (browser → tdl)
+                              POST /dl JSON: {"url":"...","dir":"...","anime":true,"dub":true,"season":"1"}
+  tdl --dir /path/to/folder   save downloads to this exact directory (with --linksite)
+  tdl -l URL                  list all formats, then: tdl -f CODE URL
+  tdl -f CODE URL             download that exact format code
+  tdl -y URL / --yes URL      no questions, best quality
+  tdl --play URL / play URL   play video HERE, no file saved (mpv/vlc)
+  tdl --play -q 720 URL       stream capped at 720p
+  tdl --listen URL            audio-only stream (music mode)
+  tdl --with-audio URL        after video, also save audio mp3 file
+                              (+audio/transcript extras move into one
+                              "Caption [id]/" folder automatically)
+  tdl --transcript URL        after download, also fetch transcript
+                              (captions -> .srt; needs Whisper only if
+                              captions missing — see youte-talk skill)
+  tdl --transcript --transcript-format vtt URL
+                              srt (subtitles) / txt (plain text) / vtt / json
+  tdl --transcript --transcript-lang hinglish URL
+                              caption language: en/hi/hinglish(en+hi)/
+                              all/custom code (default en)
+                              no captions? auto-transcribes with local
+                              Whisper (faster-whisper, CPU)
+  tdl --transcript --whisper-model base URL
+                              faster local model: tiny/base/small/medium
+  tdl --embed-subs --transcript-lang hi URL
+                              mux hi subtitles INTO the mp4 itself
+                              (needs ffmpeg; needs captions to exist)
+  tdl --lyrics hendi URL       Gemini: song? lyrics file (typos fixed,
+                              key in ~/.config/tdl/gemini.key)
+  tdl --translate hindi URL    Gemini: translate .srt to your language
+  tdl --cookies-from-browser chrome URL
+                              private / login-only Insta / YT age-restricted
+  tdl --cookies cookies.txt URL
+                              use exported cookies file
+  tdl browse / tdl --update / tdl --help
+  tdl -V URL / --verbose URL   full tool logs (default is clean + progress)
+
+Instagram examples:
+  tdl -i https://www.instagram.com/reel/xxxx/
+  tdl -i https://www.instagram.com/p/xxxx/        # single or carousel
+  tdl -q 720 https://www.instagram.com/reel/xxxx/ # reel capped at 720p
+  tdl -a https://www.instagram.com/reel/xxxx/     # reel audio -> mp3
+  tdl --cookies-from-browser chrome -i https://www.instagram.com/p/xxxx/
+  tdl --hive https://www.instagram.com/p/xxxx/    # login path (private / 403)
+                                                  # needs instaloader, session saved
+
+Site/page examples (no direct link?):
+  tdl --page https://example.com/downloads/       # lists files, pick 1 3 5
+  tdl --page --all https://example.com/files/     # grab everything
+  tdl --page --ext zip https://example.com/big-pack/
+  tdl --page --ext mp3,zip,pdf https://site.com/post/
+
+Link/anime stream examples (embedded m3u8/mp4/iframe):
+  tdl --linksite https://hianimes.se/watch/nichijou-my-ordinary-life-episode-1-jbvkok
+  tdl --linksite --all https://hianimes.se/watch/xxxx
+  # notes: m3u8 streams need ffmpeg; JS-obfuscated players (zokoanime, etc.)
+  # are auto-cracked to reveal the real HLS stream (+ subtitles).
+
+Quality examples:
+  tdl -q 1080 https://www.youtube.com/watch?v=xxxx
+  tdl -q 480 https://youtube.com/shorts/xxxx
+  tdl -q best https://www.tiktok.com/@user/video/xxxx
+  tdl -a -q 320k https://soundcloud.com/artist/track
+  tdl https://example.com/song.mp3    # direct = no quality ask, full file
+  tdl https://example.com/photo.jpg   # direct = original quality
+
+Play examples (TermTube-style, nothing saved):
+  tdl --play https://www.youtube.com/watch?v=xxxx
+  tdl --listen https://www.youtube.com/watch?v=xxxx
+  tdl URL   # after download: offers "play here?" for the file

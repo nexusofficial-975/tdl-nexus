@@ -1,0 +1,13 @@
+# Local secrets and runtime state
+.env
+*.key
+*.pem
+credentials.json
+session-*
+.tdl-hls-cache-*/
+__pycache__/
+*.pyc
+
+# Open-source pipeline reports stay local
+FORK_REPORT.md
+SANITIZATION_REPORT.md

@@ -1,0 +1,17 @@
+
+
+
+  TERMINAL DOWNLOADER · NEXUS EDITION
+  youtube · instagram · tiktok · twitter · facebook · soundcloud · vimeo · direct links · site scrape · anime streams
+
+────────────────────────────────────────
+ tdl paste a link
+────────────────────────────────────────
+  what are you downloading?
+  1) YouTube video (watch/shorts/music)
+  2) Instagram (reel/post)
+  3) Files (old-style direct link, or a site page)
+  4) Videos (link/anime stream page via linksite)
+  pick [1-4/Enter=auto-detect]:   YT video/short, Insta reel/post, TikTok, direct mp3/mp4/jpg, or stream pages (--linksite)...
+  flags ok too: -q 720 URL | -a URL | -i URL | --hive URL | --page URL | --file URL | --linksite URL | --receive | --dir PATH
+URL> No URL given. Abort.

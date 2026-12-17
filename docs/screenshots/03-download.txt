@@ -1,0 +1,22 @@
+────────────────────────────────────────
+ tdl downloading into: /tmp/tdl-shot2.Bal5Hd/down
+────────────────────────────────────────
+  link   http://127.0.0.1:8901/sample.txt
+  mode   file
+────────────────────────────────────────
+  file   sample.txt
+
+
+12/17 17:42:27 [NOTICE] Downloading 1 item(s)
+
+12/17 17:42:27 [NOTICE] Download complete: /tmp/tdl-shot2.Bal5Hd/down/sample.txt
+
+Download Results:
+gid   |stat|avg speed  |path/URI
+======+====+===========+=======================================================
+56bdc2|OK  |        n/a|/tmp/tdl-shot2.Bal5Hd/down/sample.txt
+
+Status Legend:
+(OK):download completed.
+
+✔ saved 4.0K · sample.txt

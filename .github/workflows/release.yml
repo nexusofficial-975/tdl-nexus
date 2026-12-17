@@ -1,0 +1,37 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate
+        run: |
+          bash -n tdl
+          ./tdl --version
+          ./setup.sh --help >/dev/null
+
+      - name: Build distribution
+        run: |
+          chmod +x scripts/release.sh
+          ./scripts/release.sh
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          assets=(dist/*)
+          if [ -f docs/demo/tdl-nexus-demo.mp4 ]; then
+            assets+=(docs/demo/tdl-nexus-demo.mp4)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag --generate-notes

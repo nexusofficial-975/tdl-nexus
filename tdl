@@ -1,0 +1,3129 @@
+#!/bin/bash
+# tdl v3 - terminal downloader. Run it in ANY folder, file lands there.
+# Handles: YouTube videos/shorts/music, Instagram reels/posts/carousels/stories,
+# TikTok, Twitter/X, Facebook, Reddit, SoundCloud, Vimeo, + any direct
+# audio/video/image/file link + any WEBSITE PAGE -> scrape file/zip links.
+#
+# Usage:
+#   tdl                                asks: YouTube / Instagram / Files, then link
+#   tdl --file URL                     OLD style: direct link straight to disk
+#   tdl URL                          auto + ask quality (video/audio/image)
+#   tdl --page URL                   you only have SITE link, not file link:
+#                                    scrape page for zip/pdf/mp3/mp4/jpg/etc,
+#                                    pick number(s) to download
+#   tdl --page --all URL             download ALL files found on page
+#   tdl --page --ext zip,pdf URL     only list zip/pdf on that page
+#   tdl -q 720 URL                    video 720p (144/240/360/480/720/1080/1440/2160/best)
+#   tdl -a URL                        audio -> mp3 + ask bitrate
+#   tdl -a -q 128k URL / --quality 320k  audio bitrate selector
+#   tdl -i URL / --insta URL          instagram mode (reel/post/carousel, best images)
+#   tdl -l URL                        list formats, then: tdl -f CODE URL
+#   tdl -y URL / --yes URL            no questions, best quality (script-friendly)
+#   tdl --cookies-from-browser chrome URL  private/saved posts
+#
+# Needs: curl. Full power: yt-dlp + ffmpeg + aria2c
+set -u
+TDL_VERSION="3.0.0"   # keep in sync with VERSION / CHANGELOG.md
+ORIG_ARGS=("$@")      # kept so a self-update can re-exec the original command
+
+# Self-update settings. GitHub releases are named tdl-nexus-vX.Y.Z.tar.gz and
+# include SHA256SUMS. Empty repo / no release / offline => silently skipped.
+TDL_REPO_SLUG="nexusofficial-975/tdl-nexus"
+TDL_UPDATE_API="${TDL_UPDATE_API:-https://api.github.com/repos/$TDL_REPO_SLUG/releases/latest}"
+TDL_UPDATE_BASE="${TDL_UPDATE_BASE:-https://github.com/$TDL_REPO_SLUG/releases/download}"
+TDL_UPDATE_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/tdl/latest-version"
+TDL_UPDATE_TTL="${TDL_UPDATE_TTL:-86400}"  # check at most once per day
+TDL_NO_UPDATE_CHECK=0
+SELF_UPDATE=0
+
+# ---- clean UI: colors (tty only) + quiet-by-default logs ----
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  C_BOLD=$'\e[1m'; C_DIM=$'\e[2m'; C_RESET=$'\e[0m'
+  C_GREEN=$'\e[32m'; C_CYAN=$'\e[36m'; C_YELLOW=$'\e[33m'; C_RED=$'\e[31m'
+else
+  C_BOLD=""; C_DIM=""; C_RESET=""; C_GREEN=""; C_CYAN=""; C_YELLOW=""; C_RED=""
+fi
+VERBOSE=0   # 1 = full tool logs (yt-dlp/aria2c chatter). Default: progress + one-line status.
+ui_bar() { printf '%s%s%s\n' "$C_DIM" "────────────────────────────────────────" "$C_RESET"; }
+ui_head() { # $1 title
+  ui_bar
+  printf '%s tdl %s%s\n' "$C_BOLD" "$1" "$C_RESET"
+  ui_bar
+}
+ui_kv() { printf '  %s%-6s%s %s\n' "$C_CYAN" "$1" "$C_RESET" "$2"; }  # ui_kv KEY VALUE
+ui_ok() { printf '%s✔ %s%s\n' "$C_GREEN" "$1" "$C_RESET"; }
+ui_warn() { printf '%s! %s%s\n' "$C_YELLOW" "$1" "$C_RESET"; }
+ui_err() { printf '%s✘ %s%s\n' "$C_RED" "$1" "$C_RESET"; }
+short_url() { # trim giant googlevideo-style URLs for display
+  local s="$1"
+  if [[ ${#s} -gt 72 ]]; then printf '%s…%s' "${s:0:56}" "${s: -15}"
+  else printf '%s' "$s"; fi
+}
+
+net_down() {
+  # 0 = offline (DNS dead). Only called on the failure path.
+  ! getent hosts www.youtube.com >/dev/null 2>&1 && ! getent hosts youtu.be >/dev/null 2>&1
+}
+
+# ---- TDL NEXUS banner ----
+nexus_banner() {
+  if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    C_NEXUS=$'\e[36m'; C_NEXUS2=$'\e[96m'; C_RESET=$'\e[0m'; C_BOLD=$'\e[1m'
+  else
+    C_NEXUS=""; C_NEXUS2=""; C_RESET=""; C_BOLD=""
+  fi
+  printf '%s  %sTERMINAL DOWNLOADER · NEXUS EDITION%s\n' "$C_DIM" "$C_BOLD" "$C_RESET"
+  printf '%s  youtube · instagram · tiktok · twitter · facebook · soundcloud · vimeo · direct links · site scrape · anime streams%s\n' "$C_DIM" "$C_RESET"
+  echo ""
+}
+
+# ---- self-update from the latest GitHub release ----
+# version_gt A B -> 0 when A is newer than B (semver numeric compare)
+version_gt() {
+  local IFS=. av bv i
+  local -a a b
+  a=(${1#v}); b=(${2#v})
+  for ((i=0; i<3; i++)); do
+    av="${a[i]:-0}"; bv="${b[i]:-0}"
+    [[ "$av" =~ ^[0-9]+$ ]] || av=0
+    [[ "$bv" =~ ^[0-9]+$ ]] || bv=0
+    (( av > bv )) && return 0
+    (( av < bv )) && return 1
+  done
+  return 1
+}
+
+latest_tdl_version() {
+  local resp
+  resp="$(curl -fsSL --max-time 10 -H 'Accept: application/vnd.github+json' -- "$TDL_UPDATE_API" 2>/dev/null)" || return 1
+  printf '%s\n' "$resp" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' 2>/dev/null | tr -d 'v\r\n'
+}
+
+# Download, verify and install the latest release, then re-exec the original command.
+self_update() {
+  local latest="${1:-}" archive base tmp expected actual self_path install_dir tmpfile
+  if [[ -z "$latest" ]]; then
+    latest="$(latest_tdl_version)" || { ui_err "can't reach GitHub releases (offline?)"; return 1; }
+    [[ -n "$latest" ]] || { ui_err "no release found yet — nothing to update to"; return 1; }
+  fi
+  archive="tdl-nexus-v${latest}.tar.gz"
+  base="${TDL_UPDATE_BASE%/}/v${latest}"
+  tmp="$(mktemp -d)" || return 1
+  ui_kv "update" "v$TDL_VERSION → v$latest (verified release asset)"
+
+  if ! retry_download "$archive" -- curl -fsSL --max-time 180 --retry 2 -o "$tmp/$archive" -- "$base/$archive"; then
+    ui_err "could not download $archive"; rm -rf "$tmp"; return 1
+  fi
+  if ! curl -fsSL --max-time 30 -o "$tmp/SHA256SUMS" -- "$base/SHA256SUMS" 2>/dev/null; then
+    ui_err "could not fetch SHA256SUMS — refusing to install unverified code"; rm -rf "$tmp"; return 1
+  fi
+  expected="$(grep -E "[[:space:]]$archive\$" "$tmp/SHA256SUMS" 2>/dev/null | awk '{print $1}')"
+  actual="$(sha256sum "$tmp/$archive" 2>/dev/null | awk '{print $1}')"
+  if [[ -z "$expected" || "$expected" != "$actual" ]]; then
+    ui_err "checksum mismatch — install aborted, current tdl unchanged"; rm -rf "$tmp"; return 1
+  fi
+
+  mkdir -p "$tmp/tree"
+  tar -xzf "$tmp/$archive" -C "$tmp/tree" 2>/dev/null || { ui_err "bad archive"; rm -rf "$tmp"; return 1; }
+  [[ -f "$tmp/tree/tdl" ]] || { ui_err "archive has no tdl"; rm -rf "$tmp"; return 1; }
+  bash -n "$tmp/tree/tdl" 2>/dev/null || { ui_err "downloaded script failed syntax check"; rm -rf "$tmp"; return 1; }
+  if [[ -f "$tmp/tree/VERSION" ]] && [[ "$(tr -d '[:space:]' < "$tmp/tree/VERSION")" != "$latest" ]]; then
+    ui_err "archive version mismatch — install aborted"; rm -rf "$tmp"; return 1
+  fi
+
+  self_path="$(readlink -f "${BASH_SOURCE[0]:-}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]:-}")"
+  install_dir="$(dirname -- "$self_path")"
+  if [[ ! -w "$install_dir" ]]; then
+    ui_err "$install_dir is not writable — update aborted"; rm -rf "$tmp"; return 1
+  fi
+  # Atomic replaces: never truncate the script that is currently executing.
+  tmpfile="$install_dir/.tdl-update.$$"
+  cp -- "$tmp/tree/tdl" "$tmpfile" && chmod 0755 "$tmpfile" && mv -f -- "$tmpfile" "$install_dir/tdl" || {
+    ui_err "could not replace $install_dir/tdl"; rm -f "$tmpfile"; rm -rf "$tmp"; return 1; }
+  if [[ -f "$tmp/tree/tdl-linksite.user.js" ]]; then
+    if ! cp -- "$tmp/tree/tdl-linksite.user.js" "$tmpfile" || ! chmod 0644 "$tmpfile" || ! mv -f -- "$tmpfile" "$install_dir/tdl-linksite.user.js"; then
+      rm -f "$tmpfile"; ui_warn "userscript not updated (tdl itself is)"
+    fi
+  fi
+  mkdir -p "$(dirname -- "$TDL_UPDATE_CACHE")" 2>/dev/null || true
+  printf '%s\n' "$latest" > "$TDL_UPDATE_CACHE" 2>/dev/null || true
+  ui_ok "updated to v$latest — restarting"
+  rm -rf "$tmp"
+  exec "$install_dir/tdl" "${ORIG_ARGS[@]}"
+}
+
+# Called once per day on interactive runs. Silent when offline, before the first
+# release, for --yes/non-tty runs, or when --no-update-check was given.
+check_tdl_update() {
+  [[ $TDL_NO_UPDATE_CHECK -eq 0 && $NO_ASK -eq 0 && -t 0 ]] || return 0
+  local latest="" now age mtime ans=""
+  mkdir -p "$(dirname -- "$TDL_UPDATE_CACHE")" 2>/dev/null || return 0
+  if [[ -f "$TDL_UPDATE_CACHE" ]]; then
+    now="$(date +%s)"
+    mtime="$(stat -c %Y -- "$TDL_UPDATE_CACHE" 2>/dev/null || stat -f %m -- "$TDL_UPDATE_CACHE" 2>/dev/null || echo 0)"
+    age=$(( now - mtime ))
+    if (( age < TDL_UPDATE_TTL )); then latest="$(head -n 1 -- "$TDL_UPDATE_CACHE")"; fi
+  fi
+  if [[ -z "$latest" ]]; then
+    latest="$(latest_tdl_version)" || latest=""
+    if [[ -z "$latest" ]]; then
+      printf '%s\n' "$TDL_VERSION" > "$TDL_UPDATE_CACHE" 2>/dev/null || true
+      return 0
+    fi
+    printf '%s\n' "$latest" > "$TDL_UPDATE_CACHE" 2>/dev/null || true
+  fi
+  version_gt "$latest" "$TDL_VERSION" || return 0
+  ui_warn "tdl update available: v$TDL_VERSION → v$latest"
+  read -rp "  update now? [y/N]: " ans || true
+  if [[ "$ans" =~ ^[Yy] ]]; then
+    self_update "$latest" || ui_warn "update failed — continuing with v$TDL_VERSION"
+  else
+    printf '%s\n' "$TDL_VERSION" > "$TDL_UPDATE_CACHE" 2>/dev/null || true
+    ui_kv "update" "skipped — run: tdl --self-update"
+  fi
+}
+
+# ---- network retry helper (used by every download path) ----
+# Runs a command; if it fails with a network-ish error, asks to retry.
+# The command itself is responsible for resuming (aria2c -c, curl -C -, yt-dlp --continue, HLS segment cache).
+# Usage: retry_download "label" -- command args...
+retry_download() {
+  local label="$1"; shift
+  [[ "${1:-}" == "--" ]] && shift
+  local rc=0 attempt=1 ans
+  while true; do
+    rc=0
+    if [[ $attempt -gt 1 ]]; then
+      echo ""
+      ui_kv "retry" "$label — attempt $attempt (resuming from partial file)"
+    fi
+    "$@" || rc=$?
+    [[ $rc -eq 0 ]] && return 0
+    # Non-interactive: auto-retry up to 3 times on network errors
+    if [[ ! -t 0 || $NO_ASK -eq 1 ]]; then
+      if [[ $attempt -lt 3 ]] && net_retryable "$rc"; then
+        attempt=$((attempt+1))
+        sleep 2
+        continue
+      fi
+      return $rc
+    fi
+    echo ""
+    if net_retryable "$rc"; then
+      ui_warn "$label failed (code $rc) — looks like a network error."
+    else
+      ui_err "$label failed (code $rc)"
+    fi
+    read -rp "  retry? [Y/n]: " ans || true
+    case "${ans:-y}" in
+      [Yy]*) attempt=$((attempt+1)); sleep 1; continue ;;
+      *) return $rc ;;
+    esac
+  done
+}
+
+#detect network-ish exit codes / DNS state
+net_retryable() {
+  local rc="${1:-1}"
+  net_down && return 0
+  case "$rc" in
+    6|7|28|35|52|56) return 0 ;;  # curl: resolve / connect / timeout / SSL / empty / recv
+    1|2|4|8|10|101|103) return 0 ;; # yt-dlp / ffmpeg / aria2c network-ish failures
+    *) return 1 ;;
+  esac
+}
+
+DIR="$(pwd)"
+USE_HERE=0            # 1 = save in current folder (skip the ~/TDL library)
+TDL_BASE="${TDL_BASE:-$HOME/TDL}"  # library root ("" = disabled, use cwd)
+OVERRIDE_DIR=""                    # --dir: force exact download directory
+MODE="auto"   # auto | audio | video | list | insta | page | linksite | hive | play | listen | file | receive
+URL=""
+QUALITY=""        # 144/240/360/480/720/1080/1440/2160/4k/best/worst OR 64k/128k/192k/320k/best
+AUDIO_FMT="mp3"   # fixed: video=mp4, audio=mp3, text=txt, files=native
+AUDIO_LANG=""     # e.g. hi/en/es — picked audio track (default: original)
+LYRICS_LANG=""      # free-text lyrics language for --lyrics (typos ok, Gemini fixes)
+TRANS_LANG=""       # free-text subtitle-translate target for --translate
+FORMAT_CODE=""
+NO_ASK=0
+COOKIES_ARGS=()
+SCRAPE_ALL=0
+EXT_FILTER=""     # e.g. zip,pdf,mp3 — only used with --page
+WITH_AUDIO=0        # 1 = also save audio file after video
+WITH_TRANSCRIPT=0   # 1 = also fetch transcript/captions after download
+TRANSCRIPT_FMT="srt"  # srt | vtt | json
+TRANSCRIPT_LANGS="en" # en | hi | hinglish (en+hi) | all | any yt-dlp --sub-langs value
+WHISPER_MODEL="small" # tiny|base|small|medium|large — local transcript when captions missing
+BUNDLE_DONE=0         # set when this run takes audio/transcript extras
+FRESH=0               # 1 = this run fetched new media (Gemini offers need it)
+EMBED_SUBS=0          # 1 = mux subtitles into the mp4 itself (needs ffmpeg)
+LYRICS_LANG=""        # free-text lyrics language (--lyrics hendi -> Hindi, typos ok)
+TRANS_LANG=""         # free-text subtitle-translate target (--translate hindi)
+# Gemini key: env wins, else ~/.config/tdl/gemini.key (chmod 600)
+if [[ -z "${GEMINI_API_KEY:-}" && -f "$HOME/.config/tdl/gemini.key" ]]; then
+  GEMINI_API_KEY="$(head -n 1 "$HOME/.config/tdl/gemini.key" 2>/dev/null | tr -d '\r\n\t ')"
+fi
+HIVE_USER=""        # instagram username for --hive (else $INSTAHIVE_USER or prompt)
+# linksite type pre-selection (set when user picks option 4 from interactive menu)
+LINKSITE_TYPE_SET=0
+LINKSITE_IS_ANIME=0
+LINKSITE_IS_DUB=0
+LINKSITE_IS_SUB=0
+LINKSITE_ANIME_NAME=""
+LINKSITE_SEASON=""
+# linksite bulk download
+LINKSITE_BULK=0
+# generic bulk download (all modes except "files")
+GENERIC_BULK=0
+BULK_PLAYLIST_NAME=""
+BULK_LINKS=()
+BULK_ANIME_NAME=""
+BULK_SEASON=""
+BULK_IS_DUB=0
+BULK_IS_SUB=0
+BULK_WITH_TRANSCRIPT=0
+BULK_EMBED_SUBS=0
+BULK_TRANS_LANG="en"
+
+print_help() {
+  cat <<'EOF'
+TDL NEXUS - terminal downloader into current folder
+
+Usage:
+  tdl                           asks first: YouTube / Instagram / Files,
+                                then takes the link
+  tdl --file URL                OLD style: direct download link straight
+                                to disk, no questions asked
+  Library (auto-created): ~/TDL/{YouTube,Instagram}/{single,bulk}/
+    videos/bundles land as dated folders: 2026-09-27 Caption [id]/
+    (newest first). TDL_BASE=/path changes root, TDL_BASE="" disables.
+    Existing loose files are auto-migrated into single/ on first run.
+  tdl --here URL                save in THIS folder, not the library
+  tdl URL                     auto: YT video/short, Insta reel/post,
+                              TikTok, X, FB, SoundCloud, or direct
+                              mp3/mp4/jpg/png/zip/pdf — then ASKS quality
+  tdl -q 720 URL              video quality: 144/240/360/480/720/1080/
+                              1440/2160/4k/best/worst (also: 720p, best)
+  tdl --audio-lang hi URL     dubbed track: list with l at prompt, or
+                              pass hi/en/es… (video + audio + stream)
+  tdl -a URL                  audio only -> mp3, asks bitrate
+  tdl -a -q 192k URL          audio bitrate directly: 64k/96k/128k/192k/
+                              256k/320k/best
+  tdl -i URL / --insta URL    instagram reel/post/carousel/story
+                              (images = original quality, video = asks)
+  tdl --hive URL / --instahive URL
+                              instagram via InstaHive/instaloader login
+                              (private posts, yt-dlp says login required)
+  tdl --hive --hive-user myname URL
+                              non-interactive hive login user
+                              (password via prompt or $INSTAHIVE_PASSWORD)
+  tdl --page URL / --site URL / --scrape URL
+                              NO direct link? give SITE/PAGE link:
+                              finds zip/pdf/mp3/mp4/jpg/etc on that
+                              page, you pick number(s) to download
+  tdl --page --all URL        download ALL files found on page
+  tdl --page --ext zip,pdf URL  only show zip/pdf on that page
+  tdl --bulk URL [URL...]       bulk download multiple links (YouTube, Instagram,
+                                stream pages — every mode except Files)
+                                interactive mode: pick option 1/2/4 then "2) Bulk"
+  tdl --linksite URL / --stream URL / --anime URL
+                              link/anime STREAM page (hianimes, etc.):
+                              scrapes embedded m3u8/mp4/iframe streams,
+                              you pick number(s) to download (m3u8 via ffmpeg)
+  tdl --linksite --all URL    download ALL streams found on page
+  tdl --receive               start local HTTP receiver (browser → tdl)
+                              POST /dl JSON: {"url":"...","dir":"...","anime":true,"dub":true,"season":"1"}
+  tdl --dir /path/to/folder   save downloads to this exact directory (with --linksite)
+  tdl -l URL                  list all formats, then: tdl -f CODE URL
+  tdl -f CODE URL             download that exact format code
+  tdl -y URL / --yes URL      no questions, best quality
+  tdl --play URL / play URL   play video HERE, no file saved (mpv/vlc)
+  tdl --play -q 720 URL       stream capped at 720p
+  tdl --listen URL            audio-only stream (music mode)
+  tdl --with-audio URL        after video, also save audio mp3 file
+                              (+audio/transcript extras move into one
+                              "Caption [id]/" folder automatically)
+  tdl --transcript URL        after download, also fetch transcript
+                              (captions -> .srt; needs Whisper only if
+                              captions missing — see youte-talk skill)
+  tdl --transcript --transcript-format vtt URL
+                              srt (subtitles) / txt (plain text) / vtt / json
+  tdl --transcript --transcript-lang hinglish URL
+                              caption language: en/hi/hinglish(en+hi)/
+                              all/custom code (default en)
+                              no captions? auto-transcribes with local
+                              Whisper (faster-whisper, CPU)
+  tdl --transcript --whisper-model base URL
+                              faster local model: tiny/base/small/medium
+  tdl --embed-subs --transcript-lang hi URL
+                              mux hi subtitles INTO the mp4 itself
+                              (needs ffmpeg; needs captions to exist)
+  tdl --lyrics hendi URL       Gemini: song? lyrics file (typos fixed,
+                              key in ~/.config/tdl/gemini.key)
+  tdl --translate hindi URL    Gemini: translate .srt to your language
+  tdl --cookies-from-browser chrome URL
+                              private / login-only Insta / YT age-restricted
+  tdl --cookies cookies.txt URL
+                              use exported cookies file
+  tdl browse / tdl --update / tdl --help
+                               --update refreshes yt-dlp
+  tdl --self-update            update tdl itself from the latest GitHub release
+                               (checksum-verified; asks y/N on normal runs,
+                               once per day; -y / non-tty skip the check)
+  tdl --no-update-check        skip the daily update check for this run
+  tdl -V URL / --verbose URL   full tool logs (default is clean + progress)
+
+Instagram examples:
+  tdl -i https://www.instagram.com/reel/xxxx/
+  tdl -i https://www.instagram.com/p/xxxx/        # single or carousel
+  tdl -q 720 https://www.instagram.com/reel/xxxx/ # reel capped at 720p
+  tdl -a https://www.instagram.com/reel/xxxx/     # reel audio -> mp3
+  tdl --cookies-from-browser chrome -i https://www.instagram.com/p/xxxx/
+  tdl --hive https://www.instagram.com/p/xxxx/    # login path (private / 403)
+                                                  # needs instaloader, session saved
+
+Site/page examples (no direct link?):
+  tdl --page https://example.com/downloads/       # lists files, pick 1 3 5
+  tdl --page --all https://example.com/files/     # grab everything
+  tdl --page --ext zip https://example.com/big-pack/
+  tdl --page --ext mp3,zip,pdf https://site.com/post/
+
+Link/anime stream examples (embedded m3u8/mp4/iframe):
+  tdl --linksite https://hianimes.se/watch/nichijou-my-ordinary-life-episode-1-jbvkok
+  tdl --linksite --all https://hianimes.se/watch/xxxx
+  # notes: m3u8 streams need ffmpeg; JS-obfuscated players (zokoanime, etc.)
+  # are auto-cracked to reveal the real HLS stream (+ subtitles).
+
+Quality examples:
+  tdl -q 1080 https://www.youtube.com/watch?v=xxxx
+  tdl -q 480 https://youtube.com/shorts/xxxx
+  tdl -q best https://www.tiktok.com/@user/video/xxxx
+  tdl -a -q 320k https://soundcloud.com/artist/track
+  tdl https://example.com/song.mp3    # direct = no quality ask, full file
+  tdl https://example.com/photo.jpg   # direct = original quality
+
+Play examples (TermTube-style, nothing saved):
+  tdl --play https://www.youtube.com/watch?v=xxxx
+  tdl --listen https://www.youtube.com/watch?v=xxxx
+  tdl URL   # after download: offers "play here?" for the file
+EOF
+}
+
+is_extractor_url() {
+  echo "$1" | grep -qiE "(youtube\.com|youtu\.be|music\.youtube|instagram\.com|instagr\.am|tiktok\.com|vt\.tiktok|twitter\.com|x\.com|facebook\.com|fb\.com|fb\.watch|reddit\.com|vimeo\.com|dailymotion\.com|twitch\.tv|soundcloud\.com|mixcloud\.com|bandcamp\.com|pinterest\.com|linkedin\.com|bilibili\.com|odysee\.com|rumble\.com|kick\.com|streamable\.com|imgur\.com|threads\.com|snapchat\.com)"
+}
+
+is_insta_url() {
+  echo "$1" | grep -qiE "(instagram\.com|instagr\.am)"
+}
+
+is_direct_file() {
+  echo "$1" | grep -qiE "\.(mp3|m4a|aac|ogg|opus|wav|flac|wma|mp4|m4v|mkv|webm|mov|avi|flv|wmv|jpg|jpeg|png|webp|gif|bmp|svg|avif|ico|heic|heif|pdf|zip|rar|7z|tar\.gz|tgz|exe|apk|dmg|iso|img|txt|csv|json|srt|vtt|epub|mobi|cbz|cbr|psd|ai|ttf|otf)([?#]|$)"
+}
+
+# map 720/720p/1080p/4k/best -> yt-dlp -f string. $2 = audio language pin (optional).
+# *=contains on purpose: shorts like "es" must match "es-US" dubbed tracks.
+video_format_for() {
+  local q lsel=""
+  q="$(echo "${1:-best}" | tr '[:upper:]' '[:lower:]' | sed -e 's/p$//' -e 's/ //g')"
+  [[ -n "${2:-}" ]] && lsel="[language*=${2}]"
+  case "$q" in
+    ""|best|b) echo "bv*+ba${lsel}/b${lsel}/best" ;;
+    worst|w) echo "wv*+wa${lsel}/w${lsel}/best" ;;
+    144|240|360|480|720|1080|1440|2160)
+      echo "bv*[height<=${q}]+ba${lsel}/b[height<=${q}]${lsel}/b" ;;
+    4k|2160p) echo "bv*[height<=2160]+ba${lsel}/b[height<=2160]${lsel}/b" ;;
+    *) echo "bv*+ba${lsel}/b${lsel}/best" ;;
+  esac
+}
+
+# map 128k/best -> yt-dlp --audio-quality 0-10
+audio_quality_for() {
+  local q
+  q="$(echo "${1:-best}" | tr '[:upper:]' '[:lower:]' | sed -e 's/ //g')"
+  case "$q" in
+    ""|best|b|320k|320|0) echo "0" ;;
+    256k|256|2) echo "2" ;;
+    192k|192|4) echo "4" ;;
+    128k|128|5) echo "5" ;;
+    96k|96|7) echo "7" ;;
+    64k|64|32k|9) echo "9" ;;
+    *) echo "0" ;;
+  esac
+}
+
+# map en/hi/hinglish/all -> yt-dlp --sub-langs value.
+# Exact codes on purpose: regexes like en.* also match dozens of
+# auto-translated tracks (en-xx) -> slow + HTTP 429s. Custom regex
+# still works via passthrough (e.g. --transcript-lang "en.*").
+transcript_langs_for() {
+  local l raw="$1"
+  l="$(echo "${raw:-en}" | tr '[:upper:]' '[:lower:]' | sed -e 's/[ _-]//g')"
+  case "$l" in
+    ""|en|english|eng) echo "en" ;;
+    hi|hindi) echo "hi" ;;
+    hinglish|hing|hien|enhi|both) echo "en,hi" ;;
+    all) echo "all" ;;
+    auto) echo "en" ;;
+    *) echo "$raw" ;;  # custom code/regex passthrough
+  esac
+}
+
+prompt_video_quality() {
+  # sets QUALITY globally; only when tty, else keep best
+  if [[ $NO_ASK -eq 1 || -n "$QUALITY" || ! -t 0 ]]; then return 0; fi
+  printf '%s quality %s %s(images: original)%s\n' "$C_BOLD" "$C_DIM" "" "$C_RESET"
+  echo "  1) best        2) 4K    3) 1440p  4) 1080p"
+  echo "  5) 720p        6) 480p  7) 360p   8) small   9) list all"
+  read -rp "  pick [Enter=best]: " c || true
+  case "${c:-1}" in
+    1|"") QUALITY="best" ;;
+    2) QUALITY="2160" ;;
+    3) QUALITY="1440" ;;
+    4) QUALITY="1080" ;;
+    5) QUALITY="720" ;;
+    6) QUALITY="480" ;;
+    7) QUALITY="360" ;;
+    8) QUALITY="240" ;;
+    9) MODE="list" ;;
+    144|240|360|480|720|1080|1440|2160|4k|best|worst) QUALITY="$c" ;;
+    *) QUALITY="best" ;;
+  esac
+}
+
+prompt_audio_track() {
+  # dubbed-track picker. $1 = url. One extra fetch only if user asks to list.
+  if [[ $NO_ASK -eq 1 || ! -t 0 || -n "$AUDIO_LANG" ]]; then return 0; fi
+  local u="$1" ans=""
+  read -rp "  audio track? [Enter]=original, code (hi/en…), l=list: " ans || true
+  case "$ans" in
+    "" ) : ;;
+    l|L)
+      echo "  audio tracks available:"
+      yt-dlp -F -- "$u" 2>/dev/null | grep -iE "^ID|audio only" | head -n 25
+      read -rp "  code? [Enter]=original: " ans || true
+      [[ -n "$ans" && "$ans" != "l" && "$ans" != "L" ]] && AUDIO_LANG="$ans" ;;
+    *) AUDIO_LANG="$ans" ;;
+  esac
+}
+
+prompt_subs() {
+  # integrate-subtitles question, asked BEFORE download so mux is one pass.
+  # Explicit flags (--embed-subs / --transcript) win; never double-ask.
+  if [[ $NO_ASK -eq 1 || ! -t 0 || $EMBED_SUBS -eq 1 || $WITH_TRANSCRIPT -eq 1 ]]; then return 0; fi
+  local ans=""
+  read -rp "  + subtitles inside video? [y/N]: " ans || true
+  if [[ "$ans" =~ ^[Yy] ]]; then
+    EMBED_SUBS=1
+    local lang=""
+    read -rp "  subtitle language? en/hi/hinglish/all [Enter=en]: " lang || true
+    [[ -n "$lang" ]] && TRANSCRIPT_LANGS="$lang"
+  fi
+}
+
+verify_embed() {
+  # after download: prove the subtitle track really muxed; else offer Whisper.
+  [[ $EMBED_SUBS -eq 1 ]] || return 0
+  local u="$1" v langs
+  langs="$(transcript_langs_for "${TRANSCRIPT_LANGS:-en}")"
+  v="$(find "$DIR" -maxdepth 1 -type f \( -iname '*.mp4' -o -iname '*.mkv' \) -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2-)"
+  [[ -z "$v" ]] && return 0
+  if command -v ffprobe >/dev/null 2>&1 && ffprobe -v error -show_streams -- "$v" 2>/dev/null | grep -q 'codec_type=subtitle'; then
+    ui_ok "subtitles integrated [$langs]"
+  else
+    ui_warn "no [$langs] subtitles on YouTube — nothing integrated."
+    if [[ $NO_ASK -eq 0 && -t 0 ]]; then
+      local ans=""
+      read -rp "  make them with local Whisper instead? [y/N]: " ans || true
+      if [[ "$ans" =~ ^[Yy] ]]; then
+        echo ""
+        WITH_TRANSCRIPT=1
+        if fetch_transcript "$u"; then BUNDLE_DONE=1; fi
+      fi
+    fi
+  fi
+}
+
+prompt_audio_quality() {
+  # audio is always mp3 — only bitrate is asked.
+  if [[ $NO_ASK -eq 1 || ! -t 0 ]]; then
+    [[ -z "$QUALITY" ]] && QUALITY="best"
+    return 0
+  fi
+  if [[ -z "$QUALITY" ]]; then
+    printf '%s audio quality %s\n' "$C_BOLD" "$C_RESET"
+    echo "  1) best  2) 256k  3) 192k  4) 128k  5) 96k  6) small"
+    read -rp "  pick [Enter=best]: " q || true
+    case "${q:-1}" in
+      1|"") QUALITY="best" ;;
+      2) QUALITY="256k" ;;
+      3) QUALITY="192k" ;;
+      4) QUALITY="128k" ;;
+      5) QUALITY="96k" ;;
+      6) QUALITY="64k" ;;
+      *) QUALITY="best" ;;
+    esac
+  fi
+}
+
+while [[ $# -gt 0 ]]; do
+  case "${1:-}" in
+    -h|--help|help) print_help; exit 0 ;;
+    --version) echo "tdl NEXUS v$TDL_VERSION"; exit 0 ;;
+    --receive) MODE="receive"; shift; continue ;;
+    --dir|--directory)
+      OVERRIDE_DIR="${2:-}"; shift 2 || true ;;
+    --dir=*|--directory=*) OVERRIDE_DIR="${1#*=}"; shift ;;
+    -a|--audio) MODE="audio"; shift; continue ;;
+    -v|--video) MODE="video"; shift; continue ;;
+    -i|--insta|--instagram) MODE="insta"; shift; continue ;;
+    -p|--page|--site|--scrape) MODE="page"; shift; continue ;;
+    --linksite|--stream|--anime) MODE="linksite"; shift; continue ;;
+    --file|--files|--direct) MODE="file"; shift; continue ;;  # old-style: direct link, no questions
+    --here) USE_HERE=1; shift; continue ;;  # save here, not in ~/TDL library
+    --all) SCRAPE_ALL=1; NO_ASK=1; shift; continue ;;
+    -e|--ext|--type)
+      EXT_FILTER="${2:-}"; shift 2 || true; continue ;;
+    --ext=*) EXT_FILTER="${1#--ext=}"; shift; continue ;;
+    -l|--list|--formats) MODE="list"; shift; continue ;;
+    -y|--yes|--best|--no-ask) NO_ASK=1; shift; continue ;;
+    -V|--verbose|--debug|--full-logs) VERBOSE=1; shift; continue ;;
+    --quiet) VERBOSE=0; shift; continue ;;
+    -q|--quality)
+      QUALITY="${2:-}"; NO_ASK=1; shift 2 || true; continue ;;
+    -q*) # -q720 style
+      QUALITY="${1#-q}"; NO_ASK=1; shift; continue ;;
+    --quality=*) QUALITY="${1#--quality=}"; NO_ASK=1; shift; continue ;;
+    -f|--format)
+      FORMAT_CODE="${2:-}"; NO_ASK=1; shift 2 || true; continue ;;
+    --mp3|--m4a|--opus|--wav|--flac)
+      ui_warn "audio is always mp3 now — ignoring $1"; shift; continue ;;
+    --audio-lang|--alang|--audio-track)
+      AUDIO_LANG="${2:-}"; shift 2 || true; continue ;;
+    --audio-lang=*|--alang=*|--audio-track=*) AUDIO_LANG="${1#*=}"; shift; continue ;;
+    --lyrics)
+      LYRICS_LANG="${2:-}"; shift 2 || true; continue ;;
+    --lyrics=*) LYRICS_LANG="${1#*=}"; shift; continue ;;
+    --translate)
+      TRANS_LANG="${2:-}"; shift 2 || true; continue ;;
+    --translate=*) TRANS_LANG="${1#*=}"; shift; continue ;;
+    --with-audio) WITH_AUDIO=1; shift; continue ;;
+    --no-audio) WITH_AUDIO=0; shift; continue ;;
+    --hive|--instahive) MODE="hive"; shift; continue ;;
+    --hive-user|--hive-login)
+      HIVE_USER="${2:-}"; MODE="hive"; shift 2 || true; continue ;;
+    --hive-user=*|--hive-login=*) HIVE_USER="${1#*=}"; MODE="hive"; shift; continue ;;
+    --play) MODE="play"; shift; continue ;;
+    --listen|--play-audio|--audio-play) MODE="listen"; shift; continue ;;
+    play|listen)
+      if [[ -z "$URL" ]]; then
+        [[ "$1" == "play" ]] && MODE="play" || MODE="listen"
+        shift; continue
+      fi
+      URL="$1"; shift; break ;;
+    --transcript|--with-transcript|--subs|--captions) WITH_TRANSCRIPT=1; shift; continue ;;
+    --no-transcript) WITH_TRANSCRIPT=0; shift; continue ;;
+    --transcript-format|--transcript-fmt)
+      TRANSCRIPT_FMT="${2:-srt}"; WITH_TRANSCRIPT=1; shift 2 || true; continue ;;
+    --transcript-format=*|--transcript-fmt=*) TRANSCRIPT_FMT="${1#*=}"; WITH_TRANSCRIPT=1; shift; continue ;;
+    --transcript-lang|--transcript-langs|--tl|--sub-langs|--sub-lang)
+      TRANSCRIPT_LANGS="${2:-en}"; WITH_TRANSCRIPT=1; shift 2 || true; continue ;;
+    --transcript-lang=*|--transcript-langs=*|--tl=*|--sub-langs=*|--sub-lang=*)
+      TRANSCRIPT_LANGS="${1#*=}"; WITH_TRANSCRIPT=1; shift; continue ;;
+    --embed-subs|--embed-subtitles|--embed-sub)
+      EMBED_SUBS=1; shift; continue ;;
+    --no-embed-subs) EMBED_SUBS=0; shift; continue ;;
+    --whisper-model)
+      WHISPER_MODEL="${2:-small}"; WITH_TRANSCRIPT=1; shift 2 || true; continue ;;
+    --whisper-model=*) WHISPER_MODEL="${1#*=}"; WITH_TRANSCRIPT=1; shift; continue ;;
+    --cookies-from-browser)
+      COOKIES_ARGS+=(--cookies-from-browser "${2:-}"); shift 2 || true; continue ;;
+    --cookies)
+      COOKIES_ARGS+=(--cookies "${2:-}"); shift 2 || true; continue ;;
+    --self-update|upgrade)
+      SELF_UPDATE=1; shift; continue ;;
+    --no-update-check|--skip-update-check)
+      TDL_NO_UPDATE_CHECK=1; shift; continue ;;
+    --update|update)
+      echo "updating yt-dlp (no sudo needed)…"
+      if command -v yt-dlp >/dev/null 2>&1; then
+        if (set -o pipefail; pip3 install -U --break-system-packages yt-dlp 2>&1 | tail -n 2); then
+          yt-dlp --version
+        else
+          sudo apt update && sudo apt install -y yt-dlp
+        fi
+      else
+        echo "yt-dlp not found. Install: sudo apt install yt-dlp ffmpeg aria2 -y"
+      fi
+      exit 0 ;;
+    browse|b)
+      if [[ -z "$URL" ]]; then
+        if command -v w3m >/dev/null 2>&1; then
+          echo "w3m opens. Navigate to file, press 'a' on link to save (saves into $DIR)"
+          sleep 2
+          (cd "$DIR" && w3m "https://duckduckgo.com")
+          exit 0
+        else
+          echo "w3m not installed. Install with: sudo apt install w3m -y"
+        fi
+      fi
+      shift; continue ;;
+    --) shift; URL="${1:-}"; shift || true; break ;;
+    --*) echo "Unknown option: $1 (see: tdl --help)"; exit 1 ;;
+    -*)
+      # combined short flags like -ay, -aq, -vi? expand simply
+      # if it's -ay / -ya -> audio + no-ask
+      if [[ "$1" == *a* && "$1" =~ ^-[a-z]+$ ]]; then MODE="audio"; fi
+      if [[ "$1" == *i* && "$1" =~ ^-[a-z]+$ && "$1" != "-i" ]]; then MODE="insta"; fi
+      if [[ "$1" == *y* && "$1" =~ ^-[a-z]+$ ]]; then NO_ASK=1; fi
+      if [[ "$1" == *v* && "$1" =~ ^-[a-z]+$ ]]; then MODE="video"; fi
+      if [[ "$MODE" != "auto" || "$NO_ASK" == "1" ]]; then shift; continue; fi
+      echo "Unknown option: $1 (see: tdl --help)"; exit 1 ;;
+    *) URL="$1"; shift; break ;;
+  esac
+done
+
+if [[ -n "$FORMAT_CODE" && -z "$URL" && $# -gt 0 ]]; then
+  URL="$1"; shift || true
+fi
+
+# Interactive prompt if no URL (--self-update needs no link, so stay quiet)
+if [[ -z "$URL" && $SELF_UPDATE -ne 1 ]]; then
+  nexus_banner
+  ui_head "paste a link"
+  if [[ "$MODE" != "auto" ]]; then ui_kv "armed" "$MODE (from your flags — just paste the URL)"; fi
+  # what-are-you-downloading menu (only when no CLI mode armed)
+  if [[ "$MODE" == "auto" && $NO_ASK -eq 0 && -t 0 ]]; then
+    echo "  what are you downloading?"
+    echo "  1) YouTube video (watch/shorts/music)"
+    echo "  2) Instagram (reel/post)"
+    echo "  3) Files (old-style direct link, or a site page)"
+    echo "  4) Videos (link/anime stream page via linksite)"
+    read -rp "  pick [1-4/Enter=auto-detect]: " tkind || true
+    case "${tkind:-}" in
+      1) if [[ $NO_ASK -eq 0 && -t 0 ]]; then
+           echo ""
+           echo "  1) Download one by one"
+           echo "  2) Bulk download (multiple links)"
+           read -rp "  pick [1-2/Enter=1]: " bulk || true
+           case "${bulk:-1}" in
+             2) GENERIC_BULK=1 ;;
+           esac
+         fi ;;
+      2) read -rp "  login-walled / private? [y/N]: " priv || true
+         if [[ "$priv" =~ ^[Yy] ]]; then MODE="hive"; else MODE="insta"; fi
+         if [[ $NO_ASK -eq 0 && -t 0 ]]; then
+           echo ""
+           echo "  1) Download one by one"
+           echo "  2) Bulk download (multiple links)"
+           read -rp "  pick [1-2/Enter=1]: " bulk || true
+           case "${bulk:-1}" in
+             2) GENERIC_BULK=1 ;;
+           esac
+         fi ;;
+      3) read -rp "  1) direct file link  2) site page link [Enter=1]: " fkind || true
+         if [[ "${fkind:-1}" == "2" ]]; then MODE="page"; else MODE="file"; fi ;;
+      4) MODE="linksite"
+         # ask anime/normal BEFORE the link only
+         echo ""
+         echo "  1) Anime"
+         echo "  2) Normal video"
+         read -rp "  pick [1-2/Enter=normal]: " lt || true
+         case "${lt:-2}" in
+           1) LINKSITE_IS_ANIME=1 ;;
+           *) LINKSITE_IS_ANIME=0 ;;
+         esac
+         if [[ $LINKSITE_IS_ANIME -eq 1 && $NO_ASK -eq 0 && -t 0 ]]; then
+           echo ""
+           echo "  1) Download one by one"
+           echo "  2) Bulk download (multiple links, serial ep numbering)"
+           read -rp "  pick [1-2/Enter=1]: " bulk || true
+           case "${bulk:-1}" in
+             2) LINKSITE_BULK=1 ;;
+           esac
+         fi
+         LINKSITE_TYPE_SET=1 ;;
+      ""|*) : ;;
+    esac
+  fi
+  echo "  YT video/short, Insta reel/post, TikTok, direct mp3/mp4/jpg, or stream pages (--linksite)..."
+  echo "  flags ok too: ${C_DIM}-q 720 URL | -a URL | -i URL | --hive URL | --page URL | --file URL | --linksite URL | --receive | --dir PATH${C_RESET}"
+  if [[ $LINKSITE_BULK -eq 1 || $GENERIC_BULK -eq 1 ]]; then
+    # collect links (common to both anime bulk and generic bulk)
+    echo ""
+    echo "  Paste links (space or newline separated, empty line to finish):"
+    BULK_LINKS=()
+    while true; do
+      read -r line || break
+      [[ -z "$line" ]] && break
+      for link in $line; do
+        [[ -z "$link" ]] && continue
+        BULK_LINKS+=("$link")
+      done
+    done
+    if [[ ${#BULK_LINKS[@]} -eq 0 ]]; then
+      echo "No links given. Abort."; exit 1
+    fi
+
+    if [[ $LINKSITE_BULK -eq 1 ]]; then
+      # anime-specific: dub/sub, season, subs
+      echo ""
+      echo "  1) Dub"
+      echo "  2) Sub"
+      read -rp "  pick [1-2/Enter=sub]: " ds || true
+      case "${ds:-2}" in
+        1) BULK_IS_DUB=1 ;;
+        *) BULK_IS_SUB=1 ;;
+      esac
+      read -rp "  season name/number: " BULK_SEASON || true
+      read -rp "  anime name: " BULK_ANIME_NAME || true
+      echo ""
+      echo "  1) No subtitles"
+      echo "  2) Subtitle file (.vtt, separate)"
+      echo "  3) Embed subtitles into video (needs ffmpeg remux)"
+      read -rp "  pick [1-3/Enter=1]: " subs_pick || true
+      case "${subs_pick:-1}" in
+        2) BULK_WITH_TRANSCRIPT=1; BULK_EMBED_SUBS=0 ;;
+        3) BULK_WITH_TRANSCRIPT=1; BULK_EMBED_SUBS=1 ;;
+        *) BULK_WITH_TRANSCRIPT=0; BULK_EMBED_SUBS=0 ;;
+      esac
+      if [[ $BULK_WITH_TRANSCRIPT -eq 1 ]]; then
+        read -rp "  subtitle language? en/hi/hinglish/all [Enter=en]: " BULK_TRANS_LANG || true
+        [[ -n "$BULK_TRANS_LANG" ]] || BULK_TRANS_LANG="en"
+      fi
+    else
+      # generic bulk (YouTube / Instagram): ask playlist name
+      echo ""
+      echo "  Bulk playlist name (folder inside bulk/):"
+      read -rp "  name: " BULK_PLAYLIST_NAME || true
+      [[ -z "$BULK_PLAYLIST_NAME" ]] && BULK_PLAYLIST_NAME="bulk-download"
+    fi
+
+    echo ""
+    echo "  Bulk download list:"
+    for i in "${!BULK_LINKS[@]}"; do
+      ep=$((i+1))
+      echo "  $ep) ${BULK_LINKS[$i]}"
+    done
+    read -rp "  confirm download all? [y/N]: " conf || true
+    [[ "$conf" =~ ^[Yy] ]] || { echo "Aborted."; exit 1; }
+  fi
+  if [[ ($LINKSITE_BULK -eq 1 || $GENERIC_BULK -eq 1) && ${#BULK_LINKS[@]} -gt 0 ]]; then
+    : # handled by bulk routing below
+  else
+    read -rp "URL> " URL
+  fi
+  if [[ "$URL" == "b" || "$URL" == "browse" ]]; then exec "$0" browse; fi
+
+  # peel pasted flags: -q 720 URL, -a URL, -i URL, -y URL, --mp3 etc.
+  # NOTE: keep CLI-given MODE (--page, --hive, -a …); only fill in what's missing.
+  # shellcheck disable=SC2206
+  PASTED=($URL)
+  URL=""
+  pi=0
+  while [[ $pi -lt ${#PASTED[@]} ]]; do
+    tok="${PASTED[$pi]}"
+    case "$tok" in
+      -a|--audio) MODE="audio" ;;
+      -v|--video) MODE="video" ;;
+      -i|--insta|--instagram) MODE="insta" ;;
+      -p|--page|--site|--scrape) MODE="page" ;;
+      --linksite|--stream|--anime) MODE="linksite" ;;
+      --file|--files|--direct) MODE="file" ;;
+      --here) USE_HERE=1 ;;
+      --all) SCRAPE_ALL=1; NO_ASK=1 ;;
+      --bulk) GENERIC_BULK=1; NO_ASK=1 ;;
+      -e|--ext|--type) pi=$((pi+1)); EXT_FILTER="${PASTED[$pi]:-}" ;;
+      --ext=*) EXT_FILTER="${tok#--ext=}" ;;
+      -y|--yes|--best) NO_ASK=1 ;;
+      -V|--verbose) VERBOSE=1 ;;
+      -q|--quality) pi=$((pi+1)); QUALITY="${PASTED[$pi]:-}"; NO_ASK=1 ;;
+      --quality=*) QUALITY="${tok#--quality=}"; NO_ASK=1 ;;
+      --mp3|--m4a|--opus|--wav|--flac) echo "  (audio is always mp3 now)" ;;
+      --audio-lang=*|--alang=*|--audio-track=*) AUDIO_LANG="${tok#*=}" ;;
+      --lyrics=*) LYRICS_LANG="${tok#*=}" ;;
+      --lyrics) pi=$((pi+1)); LYRICS_LANG="${PASTED[$pi]:-}" ;;
+      --translate=*) TRANS_LANG="${tok#*=}" ;;
+      --translate) pi=$((pi+1)); TRANS_LANG="${PASTED[$pi]:-}" ;;
+      --audio-lang|--alang|--audio-track)
+        pi=$((pi+1)); AUDIO_LANG="${PASTED[$pi]:-}" ;;
+      --with-audio) WITH_AUDIO=1 ;;
+      --play) MODE="play" ;;
+      --listen|--play-audio|--audio-play) MODE="listen" ;;
+      --hive|--instahive) MODE="hive" ;;
+      --hive-user=*|--hive-login=*) HIVE_USER="${tok#*=}"; MODE="hive" ;;
+      --transcript|--with-transcript|--subs|--captions) WITH_TRANSCRIPT=1 ;;
+      --transcript-lang|--transcript-langs|--tl|--sub-langs|--sub-lang)
+        pi=$((pi+1)); TRANSCRIPT_LANGS="${PASTED[$pi]:-en}"; WITH_TRANSCRIPT=1 ;;
+      --embed-subs|--embed-subtitles|--embed-sub) EMBED_SUBS=1 ;;
+      --transcript-format=*|--transcript-fmt=*) TRANSCRIPT_FMT="${tok#*=}"; WITH_TRANSCRIPT=1 ;;
+      --transcript-lang=*|--transcript-langs=*|--tl=*|--sub-langs=*|--sub-lang=*)
+        TRANSCRIPT_LANGS="${tok#*=}"; WITH_TRANSCRIPT=1 ;;
+      -l|--list) MODE="list" ;;
+      -f|--format) pi=$((pi+1)); FORMAT_CODE="${PASTED[$pi]:-}"; NO_ASK=1 ;;
+      *) URL="$tok" ;;
+    esac
+    pi=$((pi+1))
+  done
+fi
+
+if [[ -z "$URL" && $LINKSITE_BULK -ne 1 && "$MODE" != "receive" && $SELF_UPDATE -ne 1 ]]; then echo "No URL given. Abort."; exit 1; fi
+URL="$(echo "$URL" | sed -e 's/^[[:space:]"'"'"']*//' -e 's/[[:space:]"'"'"']*$//')"
+
+# Normalize quality shorthand
+if [[ -n "$QUALITY" ]]; then
+  QUALITY="$(echo "$QUALITY" | tr '[:upper:]' '[:lower:]')"
+fi
+
+# Self-update: --self-update forces it; otherwise a silent daily check with an
+# opt-in prompt. Offline / no release / non-tty / -y all skip cleanly.
+if [[ $SELF_UPDATE -eq 1 ]]; then
+  self_update || exit $?
+  exit 0
+fi
+check_tdl_update
+
+# Home library: ~/TDL/{YouTube,Instagram,Files}. Created on install/first run.
+# Date-prefixed bundle folders keep newest-first order in any file manager.
+# --here (or TDL_BASE="") keeps the old "lands in cwd" behavior.
+# YouTube/Instagram now have single/ and bulk/ subfolders.
+migrate_single_bulk() {
+  # Move any pre-existing loose files and bundle folders in YouTube/ and Instagram/ into single/
+  for sub in YouTube Instagram; do
+    lib="$TDL_BASE/$sub"
+    [[ -d "$lib" ]] || continue
+    mkdir -p "$lib/single"
+    shopt -s nullglob
+    for f in "$lib"/*; do
+      bn="$(basename -- "$f")"
+      case "$bn" in single|bulk) continue ;; esac
+      mv -- "$f" "$lib/single/" 2>/dev/null && ui_ok "migrated $bn → $sub/single/"
+    done
+    shopt -u nullglob
+  done
+}
+
+resolve_dir() {
+  if [[ $USE_HERE -eq 1 || -z "${TDL_BASE:-}" ]]; then DIR="$(pwd)"; return 0; fi
+  local sub=""
+  case "$MODE" in
+    insta|hive) sub="Instagram" ;;
+    page|file) sub="Files" ;;
+    linksite) DIR="${TDL_BASE:-$HOME/TDL}"; return 0 ;;  # bundle dir is set inside linksite_download
+    play|listen|list) DIR="$(pwd)"; return 0 ;;  # nothing saved
+    *)
+      if is_direct_file "$URL" && ! is_extractor_url "$URL" && ! is_insta_url "$URL"; then
+        sub="Files"
+      elif is_insta_url "$URL"; then
+        sub="Instagram"
+      else
+        sub="YouTube"
+      fi ;;
+  esac
+  # single vs bulk subfolder
+  if [[ $GENERIC_BULK -eq 1 && -n "$BULK_PLAYLIST_NAME" ]]; then
+    safe_name="$(sanitize_name "$BULK_PLAYLIST_NAME")"
+    DIR="$TDL_BASE/$sub/bulk/$safe_name"
+  else
+    DIR="$TDL_BASE/$sub/single"
+  fi
+  mkdir -p "$DIR" || { ui_warn "can't make $DIR — using current folder"; DIR="$(pwd)"; }
+}
+
+# Run migration once at startup (moves existing loose files into single/)
+migrate_single_bulk
+
+resolve_dir
+
+if [[ "$MODE" != "linksite" ]]; then
+  ui_head "downloading into: $DIR"
+fi
+ui_kv "link" "$(short_url "$URL")"
+if is_insta_url "$URL"; then ui_kv "site" "instagram (reel/post/carousel)"; fi
+AFMT_SHOW=""
+if [[ "$MODE" == "audio" || $WITH_AUDIO -eq 1 ]]; then AFMT_SHOW=" · $AUDIO_FMT"; fi
+ui_kv "mode" "$MODE${QUALITY:+ · $QUALITY}${FORMAT_CODE:+ · $FORMAT_CODE}${AFMT_SHOW}${AUDIO_LANG:+ · track $AUDIO_LANG}${EXT_FILTER:+ · $EXT_FILTER}${HIVE_USER:+ · $HIVE_USER}$([[ $WITH_AUDIO -eq 1 ]] && echo " · +audio")$([[ $WITH_TRANSCRIPT -eq 1 ]] && echo " · +transcript($TRANSCRIPT_FMT:$TRANSCRIPT_LANGS)")$([[ $EMBED_SUBS -eq 1 ]] && echo " · +embed")$([[ $VERBOSE -eq 1 ]] && echo " · verbose")"
+[[ ${#COOKIES_ARGS[@]} -gt 0 ]] && ui_kv "auth" "${COOKIES_ARGS[*]}"
+ui_bar
+
+scrape_page() {
+  local page_url="$1"
+  ui_kv "scan" "$(short_url "$page_url")"
+  [[ -n "$EXT_FILTER" ]] && ui_kv "filter" "$EXT_FILTER"
+  local tmphtml tmplist
+  tmphtml="$(mktemp)"; tmplist="$(mktemp)"
+  # shellcheck disable=SC2064
+  trap "rm -f '$tmphtml' '$tmplist'" RETURN
+  if ! retry_download "page" -- curl -Ls -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36" --max-time 30 -o "$tmphtml" -- "$page_url"; then
+    ui_err "could not fetch page (JS/login site?)"; return 1
+  fi
+  # extract absolute file URLs with python3 (handles relative links + &amp;)
+  if ! python3 - "$tmphtml" "$page_url" "$EXT_FILTER" > "$tmplist" <<'PY'
+import re, sys, urllib.parse
+html_path, base, ext_filter = sys.argv[1], sys.argv[2], sys.argv[3].lower()
+with open(html_path, errors='ignore') as f:
+    html = f.read()
+# href/src/content/url(...)
+raw = []
+raw += re.findall(r'''(?:href|src|data-src|data-href|content)\s*=\s*["']([^"']+)["']''', html, re.I)
+raw += re.findall(r'''url\(\s*["']?([^"')]+)["']?\s*\)''', html, re.I)
+exts = "mp3|m4a|aac|ogg|opus|wav|flac|wma|mp4|m4v|mkv|webm|mov|avi|flv|wmv|jpg|jpeg|png|webp|gif|bmp|svg|avif|ico|heic|heif|pdf|zip|rar|7z|tar\\.gz|tgz|exe|apk|dmg|iso|img|txt|csv|json|srt|vtt|epub|mobi|cbz|cbr|psd|ai|ttf|otf|doc|docx|xls|xlsx|ppt|pptx|odt|torrent|md|log|bak|deb|rpm|tar|gz|xz"
+pat = re.compile(r'\.(' + exts + r')([?#]|$)', re.I)
+want = [e.strip().lstrip('.').lower() for e in ext_filter.split(',') if e.strip()] if ext_filter else []
+seen, out = set(), []
+for r in raw:
+    r = r.strip().replace('&amp;', '&')
+    if not r or r.startswith(('javascript:', 'mailto:', 'tel:', '#', 'data:')):
+        continue
+    if re.search(r'favicon|apple-touch-icon|android-chrome|mstile-|safari-pinned|/icons?/', r, re.I):
+        continue  # site chrome, not the file you want
+    absu = urllib.parse.urljoin(base, r)
+    if not absu.startswith(('http://', 'https://')):
+        continue
+    path = urllib.parse.urlparse(absu).path
+    m = pat.search(path + ('?' if '?' in absu else ''))
+    if not m:
+        # also match query like ?file=test.zip
+        if not pat.search(absu):
+            continue
+    ext = m.group(1).lower() if m else ''
+    if want and ext not in want and not any(absu.lower().endswith('.'+w) for w in want):
+        continue
+    if absu not in seen:
+        seen.add(absu)
+        out.append(absu)
+for u in out[:200]:
+    print(u)
+PY
+  then ui_err "scrape failed (need python3)."; return 1; fi
+  local count
+  count="$(grep -c . "$tmplist" 2>/dev/null || true)"
+  if [[ -z "$count" || "$count" == "0" ]]; then
+    ui_warn "no file links found on that page."
+    echo "  JS button? browser F12 > Network > copy URL > ${C_CYAN}tdl PASTE-URL${C_RESET}"
+    echo "  video page? ${C_CYAN}tdl -y $(short_url "$page_url")${C_RESET}"
+    return 1
+  fi
+  ui_ok "found $count file(s):"
+  echo ""
+  nl -w2 -s') ' "$tmplist"
+  echo ""
+  local sel=""
+  if [[ $SCRAPE_ALL -eq 1 ]]; then
+    sel="all"
+    ui_kv "get" "all $count files…"
+  elif [[ ! -t 0 ]]; then
+    echo "  non-interactive: re-run with ${C_CYAN}--all${C_RESET}."
+    return 0
+  else
+    read -rp "  pick (1 3 5 / 1-3 / all / q): " sel || true
+  fi
+  if [[ "$sel" == "q" || "$sel" == "quit" || -z "$sel" ]]; then echo "Aborted."; return 1; fi
+  # expand "1-3" + "all" into line numbers
+  local nums=()
+  if [[ "$sel" == "all" || "$sel" == "a" ]]; then
+    mapfile -t nums < <(seq 1 "$count")
+  else
+    sel="$(echo "$sel" | tr ',' ' ')"
+    for tok in $sel; do
+      if [[ "$tok" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+        for ((n=${BASH_REMATCH[1]}; n<=${BASH_REMATCH[2]}; n++)); do nums+=("$n"); done
+      elif [[ "$tok" =~ ^[0-9]+$ ]]; then
+        nums+=("$tok")
+      fi
+    done
+  fi
+  if [[ ${#nums[@]} -eq 0 ]]; then echo "Nothing selected."; return 1; fi
+  local ok=0 fail=0 n u
+  for n in "${nums[@]}"; do
+    u="$(sed -n "${n}p" "$tmplist")"
+    [[ -z "$u" ]] && continue
+    echo ""
+    echo "=== [$n/$count] $(short_url "$u") ==="
+    if TDL_OFFER_PLAY=0 direct_download "$u"; then ok=$((ok+1)); else fail=$((fail+1)); fi
+  done
+  echo ""
+  if [[ $fail -eq 0 ]]; then ui_ok "page done: $ok ok"
+  elif [[ $ok -eq 0 ]]; then ui_err "page done: $fail failed"
+  else ui_ok "page done: $ok ok"; ui_warn "$fail failed"; fi
+  offer_play
+}
+
+# ---- crack JS-obfuscated stream players (zokoanime style) ----
+# window.__P = base64( XOR( JSON(cfg) ) ), key = 'otaku-embed-v1'
+# Deobfuscate → JSON config with real HLS `src` + subtitles.
+crack_obfuscated_player() {
+  # $1 = stream page URL. Echoes "SRC|SUB_URL" on success, nothing on failure.
+  local u="$1" tmp
+  tmp="$(mktemp)"
+  trap "rm -f '$tmp'" RETURN
+  if ! retry_download "player page" -- curl -Ls -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36" \
+      --max-time 30 -o "$tmp" -- "$u" 2>/dev/null; then
+    return 1
+  fi
+  python3 - "$tmp" <<'PY' 2>/dev/null
+import base64, json, urllib.parse, re, sys
+html = open(sys.argv[1], errors='ignore').read()
+m = re.search(r'window\.__P\s*=\s*"([^"]+)"', html)
+if not m:
+    sys.exit(1)
+blob = m.group(1)
+OBF_KEY = 'otaku-embed-v1'
+def xor(s, key):
+    return ''.join(chr(ord(c) ^ ord(key[i % len(key)])) for i, c in enumerate(s))
+try:
+    decoded = xor(base64.b64decode(blob).decode('latin-1'), OBF_KEY)
+    cfg = json.loads(urllib.parse.unquote(decoded))
+except Exception:
+    sys.exit(1)
+src = cfg.get('src', '')
+subs = [s.get('src', '') for s in cfg.get('subtitles', []) if s.get('src')]
+out = src
+if subs:
+    out += '|' + '|'.join(subs)
+print(out)
+PY
+  local rc=$?
+  trap - RETURN
+  rm -f "$tmp"
+  [[ $rc -eq 0 ]] && return 0 || return 1
+}
+
+# download a cracked HLS stream: master.m3u8 -> variant -> all segments -> mp4
+# $1 = master m3u8 URL, $2 = referer origin, $3 = output mp4 path
+download_cracked_hls() {
+  local m3u8="$1" referer="$2" out="$3"
+  local tmpdir master variant playlist downloaded
+  # persistent cache dir so retry_download can resume downloaded segments
+  tmpdir="$(dirname -- "$out")/.tdl-hls-cache-$(basename -- "$out" .mp4)"
+  mkdir -p "$tmpdir"
+
+  master="$tmpdir/master.m3u8"
+  if ! retry_download "playlist" -- curl -sL -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36" \
+      -H "Referer: $referer" --max-time 30 -o "$master" -- "$m3u8" 2>/dev/null; then
+    return 1
+  fi
+  # pick the top variant playlist (first non-comment line)
+  variant="$(grep -v '^#' "$master" | grep -v '^$' | head -1)"
+  [[ -z "$variant" ]] && return 1
+  # make absolute against the master URL
+  variant="$(python3 -c "import urllib.parse,sys; print(urllib.parse.urljoin(sys.argv[1], sys.argv[2]))" "$m3u8" "$variant" 2>/dev/null)"
+  [[ -z "$variant" ]] && return 1
+
+  playlist="$tmpdir/variant.m3u8"
+  if ! retry_download "variant playlist" -- curl -sL -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36" \
+      -H "Referer: $referer" --max-time 30 -o "$playlist" -- "$variant" 2>/dev/null; then
+    return 1
+  fi
+  # segment URLs (strip comments/blanks, make absolute against variant URL)
+  mapfile -t segs < <(grep -v '^#' "$playlist" | grep -v '^$' | \
+    python3 -c "import urllib.parse,sys
+base = sys.argv[1]
+for l in sys.stdin:
+    l = l.strip()
+    if l: print(urllib.parse.urljoin(base, l))" "$variant" 2>/dev/null)
+  [[ ${#segs[@]} -eq 0 ]] && return 1
+
+  ui_kv "get" "HLS ${#segs[@]} segments (parallel, referer set)…"
+
+  # parallel segment download with retries via python
+  downloaded="$(python3 - "$referer" "$tmpdir" "${segs[@]}" <<'PY'
+import urllib.request, os, concurrent.futures, time, sys
+referer = sys.argv[1]
+tmpdir = sys.argv[2]
+segs = sys.argv[3:]
+os.makedirs(tmpdir, exist_ok=True)
+def dl(i, u):
+    fname = os.path.join(tmpdir, f"seg_{i:05d}.ts")
+    # resume: skip already downloaded segments
+    if os.path.exists(fname) and os.path.getsize(fname) > 100:
+        return True
+    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+               "Referer": referer}
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(u, headers=headers)
+            data = urllib.request.urlopen(req, timeout=30).read()
+            if data.startswith(b'\x47'):
+                with open(fname, "wb") as f: f.write(data)
+                print(f"\r  segments: {i+1}/{len(segs)}", end="", file=sys.stderr, flush=True)
+                return True
+            time.sleep(0.5)
+        except Exception:
+            time.sleep(0.5)
+    return False
+ok = 0
+total = len(segs)
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    for ok_bool in ex.map(lambda p: dl(*p), enumerate(segs)):
+        if ok_bool: ok += 1
+print("", file=sys.stderr)
+print(ok)
+PY
+)" || downloaded=0
+  # need all segments present (cache may have most from a previous retry)
+  local seg_count=${#segs[@]}
+  [[ -z "$downloaded" || "$downloaded" -lt "$seg_count" ]] && return 1
+
+  # concatenate + remux to mp4
+  cat "$tmpdir"/seg_*.ts > "$tmpdir/combined.ts" 2>/dev/null
+  if ! ffmpeg -y -hide_banner -loglevel error -i "$tmpdir/combined.ts" -c copy "$out" 2>/dev/null; then
+    return 1
+  fi
+  # success: clean up cache
+  rm -rf "$tmpdir"
+  return 0
+}
+
+# ---- receive mode: HTTP server that accepts download jobs from browser ----
+# Usage: tdl --receive [--port 12345]
+# Browser extension posts JSON to POST http://127.0.0.1:$PORT/dl
+# Body: {"url": "...", "dir": "/path/to/save", "anime": true, "dub": true, "sub": false,
+#        "season": "1", "transcript": true, "embed": true, "transcript_lang": "en"}
+linksite_receive_server() {
+  local port="${TDL_RECEIVE_PORT:-12345}"
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  trap "rm -rf '$tmpdir'" RETURN
+
+  ui_head "tdl receive server"
+  ui_kv "listen" "http://127.0.0.1:$port/dl"
+  ui_kv "post" 'POST /dl JSON: {"url":"...","dir":"...","anime":true,"dub":true,"season":"1","transcript":true,"embed":true,"transcript_lang":"en"}'
+  echo ""
+
+  python3 - "$port" <<'PY'
+import http.server, socketserver, json, sys, os, subprocess
+
+PORT = int(sys.argv[1])
+TDL_BIN = os.path.expanduser("~/.local/bin/tdl")
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path != "/dl":
+            self.send_response(404)
+            self.end_headers()
+            return
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length)
+        try:
+            data = json.loads(body)
+        except Exception:
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(b'{"error":"invalid json"}')
+            return
+
+        url = data.get("url", "")
+        directory = data.get("dir", "")
+        anime = data.get("anime", False)
+        dub = data.get("dub", False)
+        sub = data.get("sub", False)
+        season = data.get("season", "1")
+        trans = data.get("transcript", False)
+        embed = data.get("embed", False)
+        trans_lang = data.get("transcript_lang", "en")
+        anime_name = data.get("anime_name", "anime")
+
+        if not url:
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(b'{"error":"no url"}')
+            return
+
+        cmd = [TDL_BIN, "--linksite", url]
+        if directory:
+            cmd += ["--dir", directory]
+
+        env = os.environ.copy()
+        env["TDL_RECEIVE_ANIME"] = "1" if anime else "0"
+        env["TDL_RECEIVE_DUB"] = "1" if dub else "0"
+        env["TDL_RECEIVE_SUB"] = "1" if sub else "0"
+        env["TDL_RECEIVE_SEASON"] = str(season)
+        env["TDL_RECEIVE_ANIME_NAME"] = str(anime_name)
+        env["TDL_RECEIVE_TRANSCRIPT"] = "1" if trans else "0"
+        env["TDL_RECEIVE_EMBED_SUBS"] = "1" if embed else "0"
+        env["TDL_RECEIVE_TRANSCRIPT_LANGS"] = str(trans_lang)
+        if directory:
+            env["TDL_RECEIVE_DIR"] = directory
+
+        try:
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+            result = {
+                "ok": proc.returncode == 0,
+                "rc": proc.returncode,
+                "stdout": proc.stdout[-3000:],
+                "stderr": proc.stderr[-3000:]
+            }
+        except subprocess.TimeoutExpired:
+            result = {"ok": False, "error": "timeout after 10 minutes"}
+        except Exception as ex:
+            result = {"ok": False, "error": str(ex)}
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(result).encode())
+
+    def log_message(self, format, *args):
+        pass  # silent
+
+with socketserver.TCPServer(("127.0.0.1", PORT), Handler) as httpd:
+    httpd.serve_forever()
+PY
+}
+
+# scrape a link/anime/stream page for embedded video streams (m3u8/mp4/iframe)
+# and download the ones you pick. JS-obfuscated players (zokoanime, etc.) are
+# cracked automatically to reveal the real HLS stream.
+linksite_download() {
+  local u="$1"
+  local tmphtml tmplist
+  tmphtml="$(mktemp)"; tmplist="$(mktemp)"
+  trap "rm -f '$tmphtml' '$tmplist'" RETURN
+
+  # ---- BULK DOWNLOAD MODE ----
+  if [[ $LINKSITE_BULK -eq 1 && ${#BULK_LINKS[@]} -gt 0 ]]; then
+    # settings already collected in menu: BULK_ANIME_NAME, BULK_SEASON, BULK_IS_DUB, BULK_IS_SUB, BULK_WITH_TRANSCRIPT, BULK_EMBED_SUBS, BULK_TRANS_LANG
+    local IS_ANIME=1 IS_DUB=0 IS_SUB=0 ANIME_NAME="" SEASON="" NEXT_EP=1
+    local OLD_DIR="$DIR"
+    IS_DUB=$BULK_IS_DUB
+    IS_SUB=$BULK_IS_SUB
+    ANIME_NAME="$BULK_ANIME_NAME"
+    SEASON="$BULK_SEASON"
+    WITH_TRANSCRIPT=$BULK_WITH_TRANSCRIPT
+    EMBED_SUBS=$BULK_EMBED_SUBS
+    TRANSCRIPT_LANGS="$BULK_TRANS_LANG"
+
+    echo ""
+    ui_kv "bulk" "anime: $ANIME_NAME"
+    ui_kv "bulk" "season: $SEASON"
+    ui_kv "bulk" "type: $([[ $IS_DUB -eq 1 ]] && echo "dub" || echo "sub")"
+    ui_kv "bulk" "subs: $([[ $WITH_TRANSCRIPT -eq 1 ]] && echo "yes ($TRANSCRIPT_LANGS)" || echo "no")"
+    echo ""
+
+    # build bundle dir
+    local safe_anime safe_season
+    safe_anime="$(sanitize_name "${ANIME_NAME:-anime}")"
+    safe_season="$(sanitize_name "${SEASON:-season}")"
+    BUNDLE_DIR="${TDL_BASE:-$HOME/TDL}/Videos Through Link/Anime/$safe_anime/season $safe_season"
+    # --dir overrides bundle directory exactly
+    if [[ -n "${OVERRIDE_DIR:-}" ]]; then
+      BUNDLE_DIR="$OVERRIDE_DIR"
+    fi
+    mkdir -p "$BUNDLE_DIR" || { ui_warn "can't make $BUNDLE_DIR — using $DIR"; BUNDLE_DIR="$DIR"; }
+    DIR="$BUNDLE_DIR"
+    # respect --here: save in current folder instead of bundle dir
+    if [[ $USE_HERE -eq 1 ]]; then DIR="$(pwd)"; fi
+    ui_head "downloading into: $DIR"
+
+    local bl_count=${#BULK_LINKS[@]}
+    local bi=0 bl success_ep=0
+    for bl in "${BULK_LINKS[@]}"; do
+      bi=$((bi+1))
+      NEXT_EP=$((success_ep + 1))
+      echo ""
+      echo "══════════════════════════════════════════════════════════"
+      ui_kv "bulk" "link $bi / $bl_count (ep $NEXT_EP)"
+      ui_kv "link" "$(short_url "$bl")"
+      echo "══════════════════════════════════════════════════════════"
+
+      # scrape this link for candidates
+      if ! retry_download "link $bi page" -- curl -Ls -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36" \
+          --max-time 30 -o "$tmphtml" -- "$bl" 2>/dev/null; then
+        ui_err "could not fetch link $bi — skipping"; continue
+      fi
+      if ! python3 - "$tmphtml" "$bl" > "$tmplist" <<'PY'
+import re, sys, urllib.parse, html as ihtml
+html_path, base = sys.argv[1], sys.argv[2]
+base_netloc = urllib.parse.urlparse(base).netloc
+with open(html_path, errors='ignore') as f:
+    html = f.read()
+raw = []
+raw += re.findall(r'''(?:href|src|data-src|data-href)\s*=\s*["']([^"']+)["']''', html, re.I)
+raw += re.findall(r'''url\(\s*["']?([^"')]+)["']?\s*\)''', html, re.I)
+raw += [m for m in re.findall(r'https?://[^"\'\s<>]+', html)]
+exts = "m3u8|mp4|webm|mkv|mov|ts"
+pat = re.compile(r'\.(' + exts + r')([?#]|$)', re.I)
+stream_domains = re.compile(r'(stream|play|watch|video|embed|cdn|media)', re.I)
+stream_hints = ('zokoanime','anime','watch','stream','play','embed','9anime','aniwatch','gogo','kickass','nine')
+seen, out = set(), []
+for r in raw:
+    r = ihtml.unescape(r.strip().replace('&amp;', '&').replace('\\u0026', '&').replace('\\/', '/').rstrip('\\'))
+    r = re.sub(r'[);,\}\]]+$', '', r)
+    r = re.sub(r'\)[^a-zA-Z0-9:/._-].*$', '', r)
+    if not r or r.startswith(('javascript:', 'mailto:', 'tel:', '#', 'data:')):
+        continue
+    absu = urllib.parse.urljoin(base, r)
+    if not absu.startswith(('http://', 'https://')):
+        continue
+    if re.search(r'favicon|apple-touch-icon|android-chrome|mstile-|safari-pinned|/icons?/|\.css(\?|$)|\.woff2?(\?|$)|email-protection|email-decode', absu, re.I):
+        continue
+    parsed = urllib.parse.urlparse(absu)
+    if not parsed.netloc or '.' not in parsed.netloc:
+        continue
+    path = parsed.path
+    is_media = bool(pat.search(path + ('?' if '?' in absu else ''))) or pat.search(absu)
+    cross_domain = parsed.netloc != base_netloc
+    is_stream_page = cross_domain and bool(stream_domains.search(absu)) and any(h in absu for h in stream_hints)
+    if not (is_media or is_stream_page):
+        continue
+    if not cross_domain and not is_media:
+        continue
+    if absu not in seen:
+        seen.add(absu)
+        out.append(absu)
+for u in out[:200]:
+    print(u)
+PY
+      then ui_err "scrape failed for link $bi — skipping"; continue; fi
+
+      local count
+      count="$(grep -c . "$tmplist" 2>/dev/null || true)"
+      if [[ -z "$count" || "$count" == "0" ]]; then
+        ui_warn "no streams on link $bi — skipping"; continue
+      fi
+
+      # filter by dub/sub
+      local filtered=() cu
+      while IFS= read -r cu; do
+        [[ -z "$cu" ]] && continue
+        if [[ $IS_DUB -eq 1 && "$cu" == *dub* ]]; then
+          filtered+=("$cu")
+        elif [[ $IS_SUB -eq 1 && "$cu" == *sub* ]]; then
+          filtered+=("$cu")
+        fi
+      done < "$tmplist"
+      if [[ ${#filtered[@]} -gt 0 ]]; then
+        # use first matching stream automatically for bulk
+        local sel_u="${filtered[0]}"
+      else
+        # no filter match, use first candidate
+        local sel_u
+        sel_u="$(head -n 1 "$tmplist")"
+      fi
+
+      echo ""
+      echo "  ep $bi → $(short_url "$sel_u")"
+
+      # download based on type
+      if echo "$sel_u" | grep -qi '\.m3u8'; then
+        local fname="ep${NEXT_EP}.mp4"
+        # skip if already exists
+        if [[ -f "$DIR/$fname" ]]; then
+          ui_warn "already on disk: $fname — skipping ep $bi"
+          bi=$((bi+1))
+          continue
+        fi
+        ui_kv "get" "m3u8 → ffmpeg ($fname)"
+        if command -v ffmpeg >/dev/null 2>&1; then
+          if ffmpeg -y -hide_banner -loglevel info -stats -i "$sel_u" -c copy "$DIR/$fname" 2>&1 | grep -v '^\s*$'; then
+            ui_ok "saved $(du -h "$DIR/$fname" | cut -f1) · $fname"
+            success_ep=$((success_ep + 1))
+          else
+            ui_err "ffmpeg failed for m3u8 ep $bi"
+          fi
+        else
+          ui_err "ffmpeg needed for m3u8"
+        fi
+      elif echo "$sel_u" | grep -qiE '\.(mp4|webm|mkv|mov|ts)([?#]|$)'; then
+        local fname="ep${NEXT_EP}.mp4"
+        # skip if already exists
+        if [[ -f "$DIR/$fname" ]]; then
+          ui_warn "already on disk: $fname — skipping ep $bi"
+          bi=$((bi+1))
+          continue
+        fi
+        local dlrc=0
+        if command -v aria2c >/dev/null 2>&1; then
+          ui_kv "get" "aria2c ($fname)"
+          retry_download "$fname" -- aria2c -x 16 -s 16 -k 1M -c --summary-interval=1 --dir="$DIR" -o "$fname" -- "$sel_u" || dlrc=$?
+        else
+          ui_kv "get" "curl ($fname)"
+          retry_download "$fname" -- curl -L -C - -# --progress-bar -o "$DIR/$fname" -- "$sel_u" || dlrc=$?
+        fi
+        if [[ -f "$DIR/$fname" && $dlrc -eq 0 ]]; then ui_ok "saved $(du -h "$DIR/$fname" | cut -f1) · $fname" && success_ep=$((success_ep + 1)) || ui_err "download failed ep $bi"; fi
+      else
+        # embed page: crack obfuscated player
+        local cracked=""
+        cracked="$(crack_obfuscated_player "$sel_u" 2>/dev/null)" || true
+        if [[ -n "$cracked" ]]; then
+          local m3u8="${cracked%%|*}"
+          local subs="${cracked#*|}"
+          [[ "$subs" == "$cracked" ]] && subs=""
+          local ref=""
+          ref="$(echo "$m3u8" | sed -E 's#(https?://[^/]+).*#\1#')"
+          local fname="ep${NEXT_EP}.mp4"
+          # skip if already exists
+          if [[ -f "$DIR/$fname" ]]; then
+            ui_warn "already on disk: $fname — skipping ep $bi"
+            bi=$((bi+1))
+            continue
+          fi
+          ui_kv "get" "cracked → HLS → ffmpeg ($fname)"
+          if command -v ffmpeg >/dev/null 2>&1; then
+            if retry_download "$fname" -- download_cracked_hls "$m3u8" "$ref" "$DIR/$fname"; then
+              ui_ok "saved $(du -h "$DIR/$fname" | cut -f1) · $fname"
+              success_ep=$((success_ep + 1))
+              # subtitles
+              if [[ $WITH_TRANSCRIPT -eq 1 && -n "$subs" ]]; then
+                local s
+                for s in ${subs//|/ }; do
+                  local sname="ep${NEXT_EP}-subs.vtt"
+                  if curl -Ls -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36" \
+                      -H "Referer: $ref/" -o "$DIR/$sname" -- "$s" >/dev/null 2>&1; then
+                    ui_ok "subs: $sname"
+                  fi
+                done
+              fi
+              # embed subs if requested
+              if [[ $EMBED_SUBS -eq 1 && -f "$DIR/ep${NEXT_EP}-subs.vtt" ]]; then
+                local embedded="${fname%.*}-embedded.mp4"
+                if ffmpeg -y -hide_banner -loglevel error -i "$DIR/$fname" -i "$DIR/ep${NEXT_EP}-subs.vtt" \
+                    -c copy -c:s mov_text -map 0:v -map 0:a -map 1 "$DIR/$embedded" 2>/dev/null; then
+                  mv -- "$DIR/$embedded" "$DIR/$fname"
+                  ui_ok "subs embedded into $fname"
+                fi
+              fi
+            else
+              ui_err "cracked HLS failed ep $bi"
+            fi
+          else
+            ui_err "ffmpeg needed for cracked HLS"
+          fi
+        elif command -v yt-dlp >/dev/null 2>&1; then
+          ui_kv "get" "yt-dlp ($sel_u)"
+          if yt-dlp --no-playlist --no-mtime --geo-bypass --add-metadata \
+              -o "ep${NEXT_EP}.%(ext)s" -- "$sel_u" 2>&1 | grep -v '^\s*$'; then
+            ui_ok "yt-dlp saved ep $bi"
+            success_ep=$((success_ep + 1))
+          else
+            ui_err "yt-dlp failed ep $bi"
+          fi
+        else
+          ui_err "no way to download link $bi"
+        fi
+      fi
+    done
+
+    echo ""
+    ui_ok "bulk download complete: $success_ep / $bl_count episode(s) → $BUNDLE_DIR/"
+    ls -lh "$DIR" | grep -v '^d' | head -n 20
+
+    # restore DIR
+    DIR="$OLD_DIR"
+    trap - RETURN
+    rm -f "$tmphtml" "$tmplist"
+    return 0
+  fi
+
+  ui_kv "scan" "$(short_url "$u")"
+
+  if ! retry_download "page" -- curl -Ls -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36" \
+      --max-time 30 -o "$tmphtml" -- "$u"; then
+    ui_err "could not fetch page"; return 1
+  fi
+
+  # ---- pull candidate video/stream URLs from the page ----
+  if ! python3 - "$tmphtml" "$u" > "$tmplist" <<'PY'
+import re, sys, urllib.parse, html as ihtml
+html_path, base = sys.argv[1], sys.argv[2]
+base_netloc = urllib.parse.urlparse(base).netloc
+with open(html_path, errors='ignore') as f:
+    html = f.read()
+raw = []
+raw += re.findall(r'''(?:href|src|data-src|data-href)\s*=\s*["']([^"']+)["']''', html, re.I)
+raw += re.findall(r'''url\(\s*["']?([^"')]+)["']?\s*\)''', html, re.I)
+# quoted absolute URLs anywhere (JS/JSON blobs) — keep only real http(s)
+raw += [m for m in re.findall(r'https?://[^"\'\s<>]+', html)]
+exts = "m3u8|mp4|webm|mkv|mov|ts"
+pat = re.compile(r'\.(' + exts + r')([?#]|$)', re.I)
+stream_domains = re.compile(r'(stream|play|watch|video|embed|cdn|media)', re.I)
+stream_hints = ('zokoanime','anime','watch','stream','play','embed','9anime','aniwatch','gogo','kickass','nine')
+seen, out = set(), []
+for r in raw:
+    r = ihtml.unescape(r.strip().replace('&amp;', '&').replace('\\u0026', '&').replace('\\/', '/').rstrip('\\'))
+    # trim trailing CSS/JS junk that regexes can over-capture
+    r = re.sub(r'[);,\}\]]+$', '', r)
+    r = re.sub(r'\)[^a-zA-Z0-9:/._-].*$', '', r)
+    if not r or r.startswith(('javascript:', 'mailto:', 'tel:', '#', 'data:')):
+        continue
+    absu = urllib.parse.urljoin(base, r)
+    if not absu.startswith(('http://', 'https://')):
+        continue
+    if re.search(r'favicon|apple-touch-icon|android-chrome|mstile-|safari-pinned|/icons?/|\.css(\?|$)|\.woff2?(\?|$)|email-protection|email-decode', absu, re.I):
+        continue  # site chrome, not a stream
+    parsed = urllib.parse.urlparse(absu)
+    if not parsed.netloc or '.' not in parsed.netloc:
+        continue
+    path = parsed.path
+    is_media = bool(pat.search(path + ('?' if '?' in absu else ''))) or pat.search(absu)
+    cross_domain = parsed.netloc != base_netloc
+    is_stream_page = cross_domain and bool(stream_domains.search(absu)) and any(h in absu for h in stream_hints)
+    if not (is_media or is_stream_page):
+        continue
+    # drop same-domain navigation junk (no media ext) — only cross-domain embeds count
+    if not cross_domain and not is_media:
+        continue
+    if absu not in seen:
+        seen.add(absu)
+        out.append(absu)
+for u in out[:200]:
+    print(u)
+PY
+  then ui_err "scrape failed (need python3)."; return 1; fi
+
+  local count
+  count="$(grep -c . "$tmplist" 2>/dev/null || true)"
+  if [[ -z "$count" || "$count" == "0" ]]; then
+    ui_warn "no video/stream URLs found on that page."
+    echo "  JS-locked player? the real file is probably hidden in compiled JS (needs RE)."
+    echo "  try: ${C_CYAN}tdl --page $(short_url "$u")${C_RESET}  for plain file links"
+    return 1
+  fi
+  ui_ok "found $count candidate stream(s):"
+  echo ""
+
+  # ---- interactive hierarchy: anime vs normal, then dub/sub, then season ----
+  local IS_ANIME=0 IS_DUB=0 IS_SUB=0 ANIME_NAME="" SEASON="" NEXT_EP=1
+  # Receive mode: settings passed via env vars from the HTTP server
+  if [[ -n "${TDL_RECEIVE_ANIME:-}" ]]; then
+    IS_ANIME=$TDL_RECEIVE_ANIME
+    IS_DUB=$TDL_RECEIVE_DUB
+    IS_SUB=$TDL_RECEIVE_SUB
+    ANIME_NAME="${TDL_RECEIVE_ANIME_NAME:-anime}"
+    SEASON="${TDL_RECEIVE_SEASON:-1}"
+    NEXT_EP=1
+    WITH_TRANSCRIPT=$TDL_RECEIVE_TRANSCRIPT
+    EMBED_SUBS=$TDL_RECEIVE_EMBED_SUBS
+    TRANSCRIPT_LANGS="${TDL_RECEIVE_TRANSCRIPT_LANGS:-en}"
+  fi
+  local OLD_DIR="$DIR"
+  if [[ $LINKSITE_TYPE_SET -eq 1 ]]; then
+    IS_ANIME=$LINKSITE_IS_ANIME
+  fi
+
+  # ask anime/normal (if not already set from menu)
+  if [[ $IS_ANIME -eq 0 && $NO_ASK -eq 0 && -t 0 ]]; then
+    echo ""
+    echo "  1) Anime"
+    echo "  2) Normal video"
+    read -rp "  pick [1-2/Enter=normal]: " vtype || true
+    case "${vtype:-2}" in
+      1) IS_ANIME=1 ;;
+      *) IS_ANIME=0 ;;
+    esac
+  fi
+
+  # ask dub/sub/season/anime-name AFTER the link (only for anime)
+  if [[ $IS_ANIME -eq 1 && $NO_ASK -eq 0 && -t 0 ]]; then
+    echo ""
+    echo "  1) Dub"
+    echo "  2) Sub"
+    read -rp "  pick [1-2/Enter=sub]: " ds || true
+    case "${ds:-2}" in
+      1) IS_DUB=1 ;;
+      *) IS_SUB=1 ;;
+    esac
+    read -rp "  season name/number: " SEASON || true
+
+    # ---- anime: previously downloaded or new? ----
+    echo ""
+    read -rp "  download eps of an anime you already have? [y/N]: " prev || true
+    if [[ "$prev" =~ ^[Yy] ]]; then
+      read -rp "  path to the anime folder: " anime_path || true
+      if [[ -d "$anime_path" ]]; then
+        # parent dir name = anime name, grandparent dir name = season
+        ANIME_NAME="$(basename -- "$(dirname -- "$anime_path")")"
+        SEASON="$(basename -- "$anime_path")"
+        NEXT_EP=1
+        local max_ep=0 f
+        for f in "$anime_path"/ep*.mp4 "$anime_path"/ep*.mkv "$anime_path"/ep*.webm "$anime_path"/ep*.avi "$anime_path"/ep*.mov "$anime_path"/ep*.ts "$anime_path"/ep*.flv "$anime_path"/ep*.wmv; do
+          [[ -f "$f" ]] || continue
+          local bn
+          bn="$(basename -- "$f")"
+          bn="${bn#ep}"; bn="${bn%.*}"
+          if [[ "$bn" =~ ^[0-9]+$ ]]; then
+            [[ "$bn" -gt "$max_ep" ]] && max_ep="$bn"
+          fi
+        done
+        NEXT_EP=$((max_ep + 1))
+        ui_kv "resume" "$ANIME_NAME / $SEASON — next ep: $NEXT_EP"
+      else
+        ui_warn "folder not found — creating new anime instead."
+        read -rp "  anime name: " ANIME_NAME || true
+      fi
+    else
+      read -rp "  anime name: " ANIME_NAME || true
+    fi
+  fi
+
+  # ---- subtitle selection (like YouTube mode) ----
+  if [[ $IS_ANIME -eq 1 && $NO_ASK -eq 0 && -t 0 ]]; then
+    echo ""
+    echo "  1) No subtitles"
+    echo "  2) Subtitle file (.vtt, separate)"
+    echo "  3) Embed subtitles into video (needs ffmpeg remux)"
+    read -rp "  pick [1-3/Enter=1]: " subs_pick || true
+    case "${subs_pick:-1}" in
+      2) WITH_TRANSCRIPT=1; EMBED_SUBS=0 ;;
+      3) WITH_TRANSCRIPT=1; EMBED_SUBS=1 ;;
+      *) WITH_TRANSCRIPT=0; EMBED_SUBS=0 ;;
+    esac
+    if [[ $WITH_TRANSCRIPT -eq 1 ]]; then
+      read -rp "  subtitle language? en/hi/hinglish/all [Enter=en]: " trlang || true
+      [[ -n "$trlang" ]] && TRANSCRIPT_LANGS="$trlang"
+      ui_kv "subs" "language: ${TRANSCRIPT_LANGS:-en} → $( [[ $EMBED_SUBS -eq 1 ]] && echo "embed" || echo "separate .vtt" )"
+    fi
+  fi
+
+  # filter candidates by dub/sub choice when anime
+  if [[ $IS_ANIME -eq 1 ]]; then
+    local tmpfiltered
+    tmpfiltered="$(mktemp)"
+    local cu
+    while IFS= read -r cu; do
+      [[ -z "$cu" ]] && continue
+      if [[ $IS_DUB -eq 1 && "$cu" == *dub* ]]; then
+        echo "$cu" >> "$tmpfiltered"
+      elif [[ $IS_SUB -eq 1 && "$cu" == *sub* ]]; then
+        echo "$cu" >> "$tmpfiltered"
+      fi
+    done < "$tmplist"
+    if [[ -s "$tmpfiltered" ]]; then
+      mv "$tmpfiltered" "$tmplist"
+      count="$(grep -c . "$tmplist" 2>/dev/null || true)"
+    else
+      rm -f "$tmpfiltered"
+      ui_warn "no ${IS_DUB:+dub}${IS_SUB:+sub} streams found — showing all $count candidates."
+    fi
+  fi
+
+  nl -w2 -s') ' "$tmplist"
+  echo ""
+
+  # ---- build bundle directory ----
+  local BUNDLE_DIR=""
+  if [[ $IS_ANIME -eq 1 ]]; then
+    local safe_anime safe_season
+    safe_anime="$(sanitize_name "${ANIME_NAME:-anime}")"
+    safe_season="$(sanitize_name "${SEASON:-season}")"
+    BUNDLE_DIR="${TDL_BASE:-$HOME/TDL}/Videos Through Link/Anime/$safe_anime/season $safe_season"
+  else
+    BUNDLE_DIR="${TDL_BASE:-$HOME/TDL}/Videos Through Link/Normal videos"
+  fi
+  # --dir overrides bundle directory exactly (CLI or env var from receive server)
+  OVERRIDE_DIR="${TDL_RECEIVE_DIR:-${OVERRIDE_DIR:-}}"
+  if [[ -n "${OVERRIDE_DIR:-}" ]]; then
+    BUNDLE_DIR="$OVERRIDE_DIR"
+  fi
+  mkdir -p "$BUNDLE_DIR" || { ui_warn "can't make $BUNDLE_DIR — using $DIR"; BUNDLE_DIR="$DIR"; }
+
+  # ---- per-download helper: choose output filename ----
+  next_ep_name() {
+    # $1 = extension. echoes "epN.ext"
+    local ext="$1"
+    echo "ep${NEXT_EP}.${ext}"
+  }
+
+  # temporarily switch download dir to the bundle folder
+  local OLD_DIR="$DIR"
+  DIR="$BUNDLE_DIR"
+  # respect --here: save in current folder instead of bundle dir
+  if [[ $USE_HERE -eq 1 ]]; then DIR="$(pwd)"; fi
+  ui_head "downloading into: $DIR"
+
+  while true; do
+    local sel=""
+    if [[ $SCRAPE_ALL -eq 1 ]]; then
+    sel="all"; ui_kv "get" "all $count candidates…"
+  elif [[ ! -t 0 ]]; then
+    # receive mode: auto-select first matching candidate
+    if [[ -n "${TDL_RECEIVE_ANIME:-}" && ${#tmplist} -gt 0 ]]; then
+      sel="1"
+      ui_kv "get" "auto-select candidate 1/$count"
+    else
+      echo "  non-interactive: re-run with ${C_CYAN}--all${C_RESET}."; break
+    fi
+  else
+      nl -w2 -s') ' "$tmplist"
+      echo ""
+      read -rp "  pick (1 3 5 / 1-3 / all / q): " sel || true
+  fi
+  if [[ "$sel" == "q" || "$sel" == "quit" || -z "$sel" ]]; then echo "Aborted."; DIR="$OLD_DIR"; return 1; fi
+  local nums=()
+  if [[ "$sel" == "all" || "$sel" == "a" ]]; then
+    mapfile -t nums < <(seq 1 "$count")
+  else
+    sel="$(echo "$sel" | tr ',' ' ')"
+    for tok in $sel; do
+      if [[ "$tok" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+        for ((n=${BASH_REMATCH[1]}; n<=${BASH_REMATCH[2]}; n++)); do nums+=("$n"); done
+      elif [[ "$tok" =~ ^[0-9]+$ ]]; then
+        nums+=("$tok")
+      fi
+    done
+  fi
+  [[ ${#nums[@]} -eq 0 ]] && { echo "Nothing selected."; DIR="$OLD_DIR"; return 1; }
+
+  local ok=0 fail=0 n u fname
+  for n in "${nums[@]}"; do
+    u="$(sed -n "${n}p" "$tmplist")"
+    [[ -z "$u" ]] && continue
+    echo ""
+    echo "=== [$n/$count] $(short_url "$u") ==="
+    if echo "$u" | grep -qi '\.m3u8'; then
+      fname="$(next_ep_name mp4)"
+      # skip if already exists
+      if [[ -f "$DIR/$fname" ]]; then
+        ui_warn "already on disk: $fname — skipping"
+        continue
+      fi
+      ui_kv "get" "m3u8 → ffmpeg ($fname)"
+      if command -v ffmpeg >/dev/null 2>&1; then
+        if retry_download "$fname" -- ffmpeg -y -hide_banner -loglevel info -stats -i "$u" -c copy "$DIR/$fname"; then
+          ui_ok "saved $(du -h "$DIR/$fname" | cut -f1) · $fname"; ok=$((ok+1))
+        else
+          ui_err "ffmpeg failed for m3u8"; fail=$((fail+1))
+        fi
+      else
+        ui_err "ffmpeg needed for m3u8 (sudo apt install ffmpeg -y)"; fail=$((fail+1))
+      fi
+    elif echo "$u" | grep -qiE '\.(mp4|webm|mkv|mov|ts)([?#]|$)'; then
+      fname="$(basename -- "${u%%\?*}")"
+      [[ -z "$fname" || "$fname" == "/" ]] && fname="$(next_ep_name mp4)"
+      # rename to epN if it's not already epN pattern
+      if [[ ! "$fname" =~ ^ep[0-9]+\.(mp4|webm|mkv|mov|ts)$ ]]; then
+        fname="$(next_ep_name "${fname##*.}")"
+      fi
+      # skip if already exists
+      if [[ -f "$DIR/$fname" ]]; then
+        ui_warn "already on disk: $fname — skipping"
+        continue
+      fi
+      local dlrc=0
+      if command -v aria2c >/dev/null 2>&1; then
+        ui_kv "get" "aria2c ($fname)"
+        retry_download "$fname" -- aria2c -x 16 -s 16 -k 1M -c --summary-interval=1 --dir="$DIR" -o "$fname" -- "$u" || dlrc=$?
+      else
+        ui_kv "get" "curl ($fname)"
+        retry_download "$fname" -- curl -L -C - -# --progress-bar -o "$DIR/$fname" -- "$u" || dlrc=$?
+      fi
+      if [[ -f "$DIR/$fname" && $dlrc -eq 0 ]]; then
+        ui_ok "saved $(du -h "$DIR/$fname" | cut -f1) · $fname"; ok=$((ok+1))
+      else
+        ui_err "direct download failed for $u"; fail=$((fail+1))
+      fi
+    else
+      # embed/stream page: try cracking obfuscated player, else yt-dlp
+      local cracked=""
+      cracked="$(crack_obfuscated_player "$u" 2>/dev/null)" || true
+      if [[ -n "$cracked" ]]; then
+        local m3u8="${cracked%%|*}"
+        local subs="${cracked#*|}"
+        [[ "$subs" == "$cracked" ]] && subs=""
+        local ref=""
+        ref="$(echo "$m3u8" | sed -E 's#(https?://[^/]+).*#\1#')"
+        fname="$(next_ep_name mp4)"
+        # skip if already exists
+        if [[ -f "$DIR/$fname" ]]; then
+          ui_warn "already on disk: $fname — skipping"
+          continue
+        fi
+        ui_kv "get" "obfuscated player cracked → HLS → ffmpeg ($fname)"
+        if command -v ffmpeg >/dev/null 2>&1; then
+          if retry_download "$fname" -- download_cracked_hls "$m3u8" "$ref" "$DIR/$fname"; then
+            ui_ok "saved $(du -h "$DIR/$fname" | cut -f1) · $fname"; ok=$((ok+1))
+            # ---- subtitles (like YouTube mode) ----
+            if [[ $WITH_TRANSCRIPT -eq 1 ]]; then
+              local got_subs=0
+              # 1) try subs from cracked config
+              if [[ -n "$subs" ]]; then
+                local s
+                for s in ${subs//|/ }; do
+                  local sname
+                  sname="ep${NEXT_EP}-subs.vtt"
+                  if curl -Ls -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36" \
+                      -H "Referer: $ref/" -o "$DIR/$sname" -- "$s" >/dev/null 2>&1; then
+                    ui_ok "subs: $sname"; got_subs=1
+                  fi
+                done
+              fi
+              # 2) if no subs yet and yt-dlp available, try fetching captions from the stream page
+              if [[ $got_subs -eq 0 && -n "$u" ]]; then
+                local sub_before
+                sub_before="$(newest_mtime)"
+                if yt-dlp --skip-download --no-playlist --no-mtime \
+                    --write-subs --write-auto-subs --sub-langs "$(transcript_langs_for "${TRANSCRIPT_LANGS:-en}")" \
+                    --convert-subs srt -o "$DIR/ep${NEXT_EP}.%(ext)s" -- "$u" >/dev/null 2>&1; then
+                  # find newly created subtitle
+                  local nsf
+                  nsf="$(find "$DIR" -maxdepth 1 -type f -newermt "@$sub_before" \( -iname '*.srt' -o -iname '*.vtt' \) -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2-)"
+                  if [[ -n "$nsf" ]]; then
+                    mv -- "$nsf" "$DIR/ep${NEXT_EP}-subs.vtt" 2>/dev/null
+                    ui_ok "subs: ep${NEXT_EP}-subs.vtt (from yt-dlp)"; got_subs=1
+                  fi
+                fi
+              fi
+              # 3) embed into video if requested and subs exist
+              if [[ $EMBED_SUBS -eq 1 && $got_subs -eq 1 && -f "$DIR/ep${NEXT_EP}-subs.vtt" ]]; then
+                local embedded="${fname%.*}-embedded.mp4"
+                if ffmpeg -y -hide_banner -loglevel error -i "$DIR/$fname" -i "$DIR/ep${NEXT_EP}-subs.vtt" \
+                    -c copy -c:s mov_text -map 0:v -map 0:a -map 1 "$DIR/$embedded" 2>/dev/null; then
+                  mv -- "$DIR/$embedded" "$DIR/$fname"
+                  ui_ok "subs embedded into $fname"
+                else
+                  ui_warn "couldn't embed subs — keeping separate .vtt"
+                fi
+              fi
+              [[ $got_subs -eq 0 ]] && ui_warn "no subtitles found for this stream."
+            fi
+          else
+            ui_err "cracked HLS download failed"; fail=$((fail+1))
+          fi
+        else
+          ui_err "ffmpeg needed for cracked HLS (sudo apt install ffmpeg -y)"; fail=$((fail+1))
+        fi
+      elif command -v yt-dlp >/dev/null 2>&1; then
+        ui_kv "get" "embed page → yt-dlp"
+        if yt-dlp --no-playlist --no-mtime --geo-bypass --add-metadata \
+            -o "ep${NEXT_EP}.%(ext)s" -- "$u"; then
+          ui_ok "yt-dlp saved it"; ok=$((ok+1))
+        else
+          ui_warn "yt-dlp couldn't grab it (JS-locked player, no __P found)."
+          echo "  ${C_DIM}that stream URL sits behind an obfuscated player tdl can't crack.${C_RESET}"
+          fail=$((fail+1))
+        fi
+      else
+        ui_warn "yt-dlp not installed — can't process embed page $u"; fail=$((fail+1))
+      fi
+    fi
+  done
+  echo ""
+  if [[ $fail -eq 0 ]]; then ui_ok "linksite done: $ok ok"
+  elif [[ $ok -eq 0 ]]; then ui_err "linksite done: $fail failed"
+  else ui_ok "linksite done: $ok ok"; ui_warn "$fail failed"; fi
+
+  # ---- Whisper fallback (like YouTube verify_embed) ----
+  if [[ $WITH_TRANSCRIPT -eq 1 && $IS_ANIME -eq 1 && $NO_ASK -eq 0 && -t 0 ]]; then
+    local sub_exists=0
+    if ls "$DIR"/ep*-subs.vtt 1>/dev/null 2>&1; then sub_exists=1; fi
+    if [[ $sub_exists -eq 0 ]]; then
+      local latest_media
+      latest_media="$(find "$DIR" -maxdepth 1 -type f \( -iname 'ep*.mp4' -o -iname 'ep*.mkv' -o -iname 'ep*.webm' \) -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2-)"
+      if [[ -n "$latest_media" ]]; then
+        echo ""
+        echo "  no subtitle file found for $(basename -- "$latest_media")."
+        read -rp "  transcribe with local Whisper instead? [y/N]: " wans || true
+        if [[ "$wans" =~ ^[Yy] ]]; then
+          WITH_TRANSCRIPT=1
+          TRANSCRIPT_FMT="srt"
+          TRANSCRIPT_LANGS="${TRANSCRIPT_LANGS:-en}"
+          whisper_transcribe "$latest_media" || ui_warn "Whisper transcription failed."
+        fi
+      fi
+    fi
+  fi
+
+  # anime mode: ask if user wants to download next episode (with a NEW link)
+  if [[ $IS_ANIME -eq 1 && $NO_ASK -eq 0 && -t 0 ]]; then
+    local nxt=""
+    read -rp "  download next ep? [y/N]: " nxt || true
+    if [[ "$nxt" =~ ^[Yy] ]]; then
+      NEXT_EP=$((NEXT_EP + 1))
+      read -rp "  next episode link: " u || true
+      if [[ -z "$u" ]]; then
+        echo "  no link given — stopping."
+        break
+      fi
+      # re-scan the new link for candidates
+      if ! retry_download "next ep page" -- curl -Ls -A "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36" \
+          --max-time 30 -o "$tmphtml" -- "$u" 2>/dev/null; then
+        ui_err "could not fetch new link — stopping."
+        break
+      fi
+      if ! python3 - "$tmphtml" "$u" > "$tmplist" <<'PY'
+import re, sys, urllib.parse, html as ihtml
+html_path, base = sys.argv[1], sys.argv[2]
+base_netloc = urllib.parse.urlparse(base).netloc
+with open(html_path, errors='ignore') as f:
+    html = f.read()
+raw = []
+raw += re.findall(r'''(?:href|src|data-src|data-href)\s*=\s*["']([^"']+)["']''', html, re.I)
+raw += re.findall(r'''url\(\s*["']?([^"')]+)["']?\s*\)''', html, re.I)
+raw += [m for m in re.findall(r'https?://[^"\'\s<>]+', html)]
+exts = "m3u8|mp4|webm|mkv|mov|ts"
+pat = re.compile(r'\.(' + exts + r')([?#]|$)', re.I)
+stream_domains = re.compile(r'(stream|play|watch|video|embed|cdn|media)', re.I)
+stream_hints = ('zokoanime','anime','watch','stream','play','embed','9anime','aniwatch','gogo','kickass','nine')
+seen, out = set(), []
+for r in raw:
+    r = ihtml.unescape(r.strip().replace('&amp;', '&').replace('\\u0026', '&').replace('\\/', '/').rstrip('\\'))
+    r = re.sub(r'[);,\}\]]+$', '', r)
+    r = re.sub(r'\)[^a-zA-Z0-9:/._-].*$', '', r)
+    if not r or r.startswith(('javascript:', 'mailto:', 'tel:', '#', 'data:')):
+        continue
+    absu = urllib.parse.urljoin(base, r)
+    if not absu.startswith(('http://', 'https://')):
+        continue
+    if re.search(r'favicon|apple-touch-icon|android-chrome|mstile-|safari-pinned|/icons?/|\.css(\?|$)|\.woff2?(\?|$)|email-protection|email-decode', absu, re.I):
+        continue
+    parsed = urllib.parse.urlparse(absu)
+    if not parsed.netloc or '.' not in parsed.netloc:
+        continue
+    path = parsed.path
+    is_media = bool(pat.search(path + ('?' if '?' in absu else ''))) or pat.search(absu)
+    cross_domain = parsed.netloc != base_netloc
+    is_stream_page = cross_domain and bool(stream_domains.search(absu)) and any(h in absu for h in stream_hints)
+    if not (is_media or is_stream_page):
+        continue
+    if not cross_domain and not is_media:
+        continue
+    if absu not in seen:
+        seen.add(absu)
+        out.append(absu)
+for u in out[:200]:
+    print(u)
+PY
+      then ui_err "scrape failed (need python3)."; break; fi
+      count="$(grep -c . "$tmplist" 2>/dev/null || true)"
+      if [[ -z "$count" || "$count" == "0" ]]; then
+        ui_warn "no video/stream URLs found on new link — stopping."
+        break
+      fi
+      # re-filter by dub/sub
+      if [[ $IS_ANIME -eq 1 ]]; then
+        local tmpfiltered
+        tmpfiltered="$(mktemp)"
+        local cu
+        while IFS= read -r cu; do
+          [[ -z "$cu" ]] && continue
+          if [[ $IS_DUB -eq 1 && "$cu" == *dub* ]]; then
+            echo "$cu" >> "$tmpfiltered"
+          elif [[ $IS_SUB -eq 1 && "$cu" == *sub* ]]; then
+            echo "$cu" >> "$tmpfiltered"
+          fi
+        done < "$tmplist"
+        if [[ -s "$tmpfiltered" ]]; then
+          mv "$tmpfiltered" "$tmplist"
+          count="$(grep -c . "$tmplist" 2>/dev/null || true)"
+        else
+          rm -f "$tmpfiltered"
+          ui_warn "no ${IS_DUB:+dub}${IS_SUB:+sub} streams found — showing all $count candidates."
+        fi
+      fi
+      continue
+    fi
+  fi
+  break
+  done
+
+  # restore DIR and offer play from the last bundle folder
+  offer_play
+  DIR="$OLD_DIR"
+  trap - RETURN
+  return 0
+}
+
+direct_download() {
+  local u="$1"
+  local FNAME
+  FNAME="$(basename -- "${u%%\?*}")"
+  [[ -z "$FNAME" || "$FNAME" == "/" ]] && FNAME="download-$(date +%F_%H-%M-%S).bin"
+  FNAME="$(echo "$FNAME" | tr -d '\n' | head -c 200)"
+  [[ -z "$FNAME" ]] && FNAME="download-$(date +%F_%H-%M-%S).bin"
+  # skip if already exists
+  if [[ -f "$DIR/$FNAME" ]]; then
+    ui_warn "already on disk: $FNAME — skipping"
+    return 0
+  fi
+  ui_kv "file" "$FNAME"
+  echo ""
+  # downloader function (resumes partial files with -c / -C -)
+  local downloader
+  if command -v aria2c >/dev/null 2>&1; then
+    # aria2c short -o takes the NEXT arg, so -o=NAME would save as "=NAME".
+    downloader="aria2c -x 16 -s 16 -k 1M -c --summary-interval=1 --dir=\"$DIR\" --out=\"$FNAME\""
+  elif command -v curl >/dev/null 2>&1; then
+    downloader="curl -L -C - -# --progress-bar -o \"$DIR/$FNAME\""
+  else
+    downloader="wget -c -P \"$DIR\" -O \"$FNAME\""
+  fi
+  # wrap with network retry
+  retry_download "$FNAME" -- bash -c "$downloader -- \"\$1\"" _ "$u"
+  local RC=$?
+  echo ""
+  if [[ $RC -eq 0 ]]; then ui_ok "saved $(du -h "$DIR/$FNAME" | cut -f1) · $FNAME"; offer_play
+  else ui_err "download failed (code $RC) — waited for network"; fi
+  return $RC
+}
+
+base_yt_args() {
+  # shared yt-dlp base: cookies + JS runtimes (no aria2c — 403 on googlevideo)
+  # quiet-by-default: progress bar only. -V restores full logs.
+  if [[ ${#COOKIES_ARGS[@]} -gt 0 ]]; then printf '%s\n' "${COOKIES_ARGS[@]}"; fi
+  if command -v node >/dev/null 2>&1; then echo "--js-runtimes"; echo "node"; fi
+  if command -v deno >/dev/null 2>&1; then echo "--js-runtimes"; echo "deno"; fi
+  if [[ $VERBOSE -eq 0 ]]; then echo "--quiet"; echo "--no-warnings"; echo "--progress"; echo "--color"; echo "always"; fi
+}
+
+save_audio_copy() {
+  local u="$1"
+  ui_kv "get" "audio copy .$AUDIO_FMT${AUDIO_LANG:+ · track $AUDIO_LANG}"
+  local aq
+  aq="$(audio_quality_for "${QUALITY:-best}")"
+  local B=()
+  mapfile -t B < <(base_yt_args)
+  cd "$DIR" || return 1
+  local RC=0 ab_before ab_after
+  ab_before="$(newest_mtime)"
+  local AFMT_SEL=()
+  [[ -n "${AUDIO_LANG:-}" ]] && AFMT_SEL=(-f "bestaudio[language*=${AUDIO_LANG}]/bestaudio")
+  if command -v ffmpeg >/dev/null 2>&1; then
+    yt-dlp --no-playlist --no-mtime --geo-bypass --add-metadata "${B[@]}" \
+      "${AFMT_SEL[@]}" -x --audio-format "$AUDIO_FMT" --audio-quality "$aq" \
+      -o "%(title).200s [%(id)s].%(ext)s" -- "$u" || RC=$?
+  else
+    if [[ ${#AFMT_SEL[@]} -gt 0 ]]; then
+      yt-dlp --no-playlist --no-mtime --geo-bypass "${B[@]}" \
+        "${AFMT_SEL[@]}" -o "%(title).200s [%(id)s].%(ext)s" -- "$u" || RC=$?
+    else
+      yt-dlp --no-playlist --no-mtime --geo-bypass "${B[@]}" \
+        -f "bestaudio/best" -o "%(title).200s [%(id)s].%(ext)s" -- "$u" || RC=$?
+    fi
+  fi
+  ab_after="$(newest_mtime)"
+  if [[ $RC -eq 0 ]]; then
+    if [[ -n "$ab_before" && "$ab_before" == "$ab_after" ]]; then
+      ui_warn "audio already on disk."
+    else
+      local af
+      af="$(newest_audio)"
+      if [[ -n "$af" ]]; then ui_ok "audio: $(basename -- "$af") ($(du -h "$af" | cut -f1))"
+      else ui_ok "audio saved."; fi
+    fi
+  else
+    ui_err "audio copy failed (code $RC)"
+  fi
+  return $RC
+}
+
+whisper_lang_for() {
+  # whisper (spoken) language for a transcript request. Hinglish songs =
+  # Hindi-dominant speech -> hi model (Devanagari out).
+  local l
+  l="$(echo "${1:-en}" | tr '[:upper:]' '[:lower:]' | sed -e 's/[ _-]//g')"
+  case "$l" in
+    hi|hindi) echo "hi" ;;
+    hinglish|hing|hien|enhi|both) echo "hi" ;;
+    en|english|eng) echo "en" ;;
+    all|auto|"") echo "auto" ;;
+    *) echo "$l" ;;
+  esac
+}
+
+whisper_tag_for() {
+  local l
+  l="$(echo "${1:-en}" | tr '[:upper:]' '[:lower:]' | sed -e 's/[ _-]//g')"
+  case "$l" in
+    hi|hindi) echo "hi" ;;
+    hinglish|hing|hien|enhi|both) echo "hinglish" ;;
+    en|english|eng) echo "en" ;;
+    *) echo "txt" ;;
+  esac
+}
+
+whisper_transcribe() {
+  # local Whisper transcript from the downloaded media (captions missing).
+  # $1 = media file. Saves Stem.<tag>.srt next to it. 0 on success.
+  local media="$1"
+  local wlang wtag model
+  wlang="$(whisper_lang_for "${TRANSCRIPT_LANGS:-en}")"
+  wtag="$(whisper_tag_for "${TRANSCRIPT_LANGS:-en}")"
+  model="${WHISPER_MODEL:-small}"
+  local stem out
+  stem="$(basename -- "$media")"; stem="${stem%.*}"
+  out="$DIR/${stem}.${wtag}.srt"
+  ui_kv "whisper" "local ($model, cpu, spoken=$wlang) — slow box: several minutes, VAD skips music"
+  if python3 -c "import faster_whisper" 2>/dev/null; then
+    if [[ "$wlang" == "auto" ]]; then wlang=""; fi
+    if python3 -u - "$media" "$out" "$model" "$wlang" <<'PY'; then
+import sys
+media, out, model_name, wlang = sys.argv[1:5]
+from faster_whisper import WhisperModel
+# tiny box (4 CPU, ~4GB RAM): greedy + 2 threads + VAD skips music-only parts
+m = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=2)
+kw = {"beam_size": 1, "vad_filter": True,
+      "vad_parameters": dict(min_silence_duration_ms=500)}
+if wlang:
+    kw["language"] = wlang
+segs, info = m.transcribe(media, **kw)
+print("[whisper] detected: %s (p=%.2f)" % (info.language, info.language_probability), flush=True)
+def ts(t):
+    ms = int(round(t * 1000))
+    h, r = divmod(ms, 3600000)
+    mnt, r = divmod(r, 60000)
+    s, ms = divmod(r, 1000)
+    return "%02d:%02d:%02d,%03d" % (h, mnt, s, ms)
+n = 0
+with open(out, "w") as f:
+    for s in segs:
+        n += 1
+        f.write("%d\n%s --> %s\n%s\n\n" % (n, ts(s.start), ts(s.end), s.text.strip()))
+        if n == 1 or n % 25 == 0:
+            print("[whisper] …%d segments" % n, file=sys.stderr, flush=True)
+print("[whisper] wrote %d segments -> %s" % (n, out), flush=True)
+PY
+      ui_ok "transcript: $(basename -- "$out") ($(du -h "$out" | cut -f1))"
+      return 0
+    fi
+    ui_warn "whisper run failed."
+    return 1
+  fi
+  if command -v whisper >/dev/null 2>&1; then
+    local wlargs=()
+    [[ "$wlang" != "auto" ]] && wlargs=(--language "$wlang")
+    if whisper "$media" --model "$model" --output_format srt --output_dir "$DIR" "${wlargs[@]}" >/dev/null 2>&1; then
+      local gen="$DIR/${stem}.srt"
+      [[ -f "$gen" ]] && mv -- "$gen" "$out"
+      ui_ok "transcript: $(basename -- "$out") ($(du -h "$out" | cut -f1))"
+      return 0
+    fi
+    return 1
+  fi
+  return 2  # no engine
+}
+
+fetch_transcript() {
+  local u="$1"
+  local fmt langs
+  fmt="$(echo "${TRANSCRIPT_FMT:-srt}" | tr '[:upper:]' '[:lower:]')"
+  case "$fmt" in vtt|json|info|srt|txt|text) :;; *) fmt="srt";; esac
+  langs="$(transcript_langs_for "${TRANSCRIPT_LANGS:-en}")"
+  ui_kv "get" "transcript .$fmt [$langs]"
+  local B=()
+  mapfile -t B < <(base_yt_args)
+  cd "$DIR" || return 1
+  local RC=0 sub_before sub_after
+  sub_before="$(newest_mtime)"
+  case "$fmt" in
+    vtt)
+      yt-dlp --skip-download --no-playlist --no-mtime \
+        --write-subs --write-auto-subs --sub-langs "$langs" \
+        "${B[@]}" -o "%(title).200s [%(id)s].%(ext)s" -- "$u" || RC=$? ;;
+    json|info)
+      yt-dlp --skip-download --no-playlist --no-mtime \
+        --write-subs --write-auto-subs --sub-langs "$langs" --write-info-json \
+        "${B[@]}" -o "%(title).200s [%(id)s].%(ext)s" -- "$u" || RC=$?
+      echo "  ${C_DIM}captions vary in quality — Whisper-grade: pip install youte-text && youtalk \"$(short_url "$u")\"${C_RESET}" ;;
+    srt)
+      if ! command -v ffmpeg >/dev/null 2>&1; then
+        echo "  ffmpeg missing, saving .vtt instead of .srt"
+        yt-dlp --skip-download --no-playlist --no-mtime \
+          --write-subs --write-auto-subs --sub-langs "$langs" \
+          "${B[@]}" -o "%(title).200s [%(id)s].%(ext)s" -- "$u" || RC=$?
+      else
+        yt-dlp --skip-download --no-playlist --no-mtime \
+          --write-subs --write-auto-subs --sub-langs "$langs" --convert-subs srt \
+          "${B[@]}" -o "%(title).200s [%(id)s].%(ext)s" -- "$u" || RC=$?
+      fi
+      if [[ $RC -ne 0 ]]; then
+        echo "  ${C_DIM}no [$langs] captions? check: yt-dlp --list-subs \"$(short_url "$u")\""
+        echo "  Whisper-grade (any language): pip install youte-text && youtalk \"$(short_url "$u")\" --format text${C_RESET}"
+      fi ;;
+    txt|text)
+      # plain-text transcript: fetch vtt, strip timings/tags, save .txt
+      yt-dlp --skip-download --no-playlist --no-mtime \
+        --write-subs --write-auto-subs --sub-langs "$langs" \
+        "${B[@]}" -o "%(title).200s [%(id)s].%(ext)s" -- "$u" || RC=$?
+      if [[ $RC -eq 0 ]]; then
+        local vf
+        vf="$(find "$DIR" -maxdepth 1 -type f -newermt "@$sub_before" \( -iname '*.vtt' -o -iname '*.srt' \) -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2-)"
+        if [[ -n "$vf" ]]; then
+          sed -e 's/<[^>]*>//g' -e '/^WEBVTT/d' -e '/^NOTE/d' -e '/-->/d' -e '/^[0-9][0-9]*$/d' -e '/^[[:space:]]*$/d' -- "$vf" | awk '{if ($0!=prev) print; prev=$0}' > "${vf%.*}.txt" && rm -f -- "$vf"
+        fi
+      else
+        echo "  ${C_DIM}no [$langs] captions? check: yt-dlp --list-subs \"$(short_url "$u")\""
+        echo "  Whisper-grade (any language): pip install youte-text && youtalk \"$(short_url "$u")\" --format text${C_RESET}"
+      fi ;;
+  esac
+  # quiet mode hides yt-dlp's own "no subtitles" line — report ourselves.
+  # RC!=0 with fresh files = partial (e.g. some auto-translate tracks 429).
+  sub_after="$(newest_mtime)"
+  if [[ "$sub_before" != "$sub_after" ]]; then
+    local sf
+    sf="$(newest_subs)"
+    [[ -z "$sf" ]] && sf="$(newest_text)"
+    if [[ -n "$sf" ]]; then ui_ok "transcript: $(basename -- "$sf") ($(du -h "$sf" | cut -f1))"
+    else ui_ok "transcript saved."; fi
+    if [[ $RC -ne 0 ]]; then ui_warn "partial — some extra tracks failed (rate-limit), main track saved."; fi
+    return 0
+  fi
+  # no captions in the required language -> transcribe locally with Whisper
+  local media
+  media="$(newest_audio)"
+  if [[ -z "$media" ]]; then
+    media="$(find "$DIR" -maxdepth 1 -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.webm' -o -iname '*.mov' \) -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2-)"
+  fi
+  if [[ -n "$media" ]]; then
+    echo "  captions empty for [$langs] — transcribing audio locally…"
+    local wr=0
+    whisper_transcribe "$media" || wr=$?
+    if [[ $wr -eq 0 ]]; then return 0; fi
+    if [[ $wr -eq 2 ]]; then
+      echo "  ${C_DIM}no local engine. One-time setup: pip3 install --break-system-packages faster-whisper"
+      echo "  (then re-run; ~250MB model on first use, CPU fine)${C_RESET}"
+    fi
+  fi
+  echo "  ${C_DIM}no [$langs] captions on this video? check: yt-dlp --list-subs \"$(short_url "$u")\""
+  echo "  Whisper-grade (any language): pip install youte-text && youtalk \"$(short_url "$u")\" --format text${C_RESET}"
+  return $RC
+}
+
+mime_for() {
+  case "$(echo "${1##*.}" | tr '[:upper:]' '[:lower:]')" in
+    mp4) echo "video/mp4" ;; mkv) echo "video/x-matroska" ;;
+    webm) echo "video/webm" ;; mov) echo "video/quicktime" ;;
+    mp3) echo "audio/mp3" ;; m4a) echo "audio/mp4" ;;
+    ogg|opus) echo "audio/ogg" ;; wav) echo "audio/wav" ;;
+    flac) echo "audio/flac" ;; *) echo "video/mp4" ;;
+  esac
+}
+
+# upload media to Gemini Files API. stdout: "name|uri|mime". stderr: chatter.
+gemini_upload() {
+  local media="$1" mime size sess finfo fname fstate furi tries
+  mime="$(mime_for "$media")"
+  size="$(stat -c%s -- "$media" 2>/dev/null || stat -f%z -- "$media" 2>/dev/null)"
+  sess="$(curl -sS -m 60 -D - -o /dev/null -X POST \
+    -H "X-Goog-Upload-Protocol: resumable" \
+    -H "X-Goog-Upload-Command: start" \
+    -H "X-Goog-Upload-Header-Content-Length: $size" \
+    -H "X-Goog-Upload-Header-Content-Type: $mime" \
+    -H "Content-Type: application/json" \
+    -d "{\"file\":{\"display_name\":\"$(basename -- "$media")\"}}" \
+    "https://generativelanguage.googleapis.com/upload/v1beta/files?key=${GEMINI_API_KEY}" 2>/dev/null | grep -i '^x-goog-upload-url:' | tr -d '\r' | cut -d' ' -f2-)"
+  [[ -z "$sess" ]] && return 1
+  finfo="$(curl -sS -m 300 -X PUT -H "Content-Length: $size" \
+    -H "X-Goog-Upload-Offset: 0" -H "X-Goog-Upload-Command: upload, finalize" \
+    --data-binary "@$media" "$sess" 2>/dev/null)"
+  fname="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("file",{}).get("name",""))' <<<"$finfo" 2>/dev/null)"
+  [[ -z "$fname" ]] && return 1
+  tries=0
+  while [[ $tries -lt 24 ]]; do
+    fstate="$(curl -sS -m 30 "https://generativelanguage.googleapis.com/v1beta/$fname?key=${GEMINI_API_KEY}" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("state",""))' 2>/dev/null)"
+    [[ "$fstate" == "ACTIVE" ]] && break
+    [[ "$fstate" == "FAILED" ]] && return 1
+    sleep 5; tries=$((tries+1))
+  done
+  [[ "$fstate" == "ACTIVE" ]] || return 1
+  furi="$(curl -sS -m 30 "https://generativelanguage.googleapis.com/v1beta/$fname?key=${GEMINI_API_KEY}" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("uri",""))' 2>/dev/null)"
+  [[ -z "$furi" ]] && return 1
+  printf '%s|%s|%s' "$fname" "$furi" "$mime"
+}
+
+gemini_rm() { # delete remote file, never fails the run
+  [[ -n "${1:-}" ]] && curl -sS -m 30 -X DELETE "https://generativelanguage.googleapis.com/v1beta/$1?key=${GEMINI_API_KEY}" >/dev/null 2>&1
+  return 0
+}
+
+gemini_gen() { # $1=file_uri $2=mime, prompt on stdin -> reply text or "ERR:.."
+  local furi="$1" mime="$2" resp
+  resp="$(python3 -c 'import json,sys; print(json.dumps({"contents":[{"parts":[{"file_data":{"file_uri":sys.argv[1],"mime_type":sys.argv[2]}},{"text":sys.stdin.read()}]}]}))' "$furi" "$mime" | curl -sS -m 180 -H "Content-Type: application/json" -d @- "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}" 2>/dev/null)"
+  python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+    print("\n".join(p.get("text","") for p in d["candidates"][0]["content"]["parts"]))
+except Exception:
+    print("ERR:"+json.dumps(d)[:300])' <<<"$resp"
+}
+
+gemini_textgen() { # $1=prompt, content on stdin -> reply text or "ERR:.."
+  local prompt="$1" resp
+  resp="$(python3 -c 'import json,sys; print(json.dumps({"contents":[{"parts":[{"text":sys.argv[1] + sys.stdin.read()}]}]}))' "$prompt" | curl -sS -m 120 -H "Content-Type: application/json" -d @- "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}" 2>/dev/null)"
+  python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+    print("\n".join(p.get("text","") for p in d["candidates"][0]["content"]["parts"]))
+except Exception:
+    print("ERR:"+json.dumps(d)[:300])' <<<"$resp"
+}
+
+# lyrics for a song, language as free text (typos fixed by Gemini itself).
+# $1=media $2=user text. 0=saved Stem.lyrics.txt, 2=not a song, 1=failed.
+gemini_lyrics() {
+  local media="$1" userlang="$2" up stem out dir reply lang body
+  dir="$(dirname -- "$media")"
+  stem="$(basename -- "$media")"; stem="${stem%.*}"
+  out="$dir/${stem}.lyrics.txt"
+  ui_kv "gemini" "uploading $(basename -- "$media") ($(du -h "$media" | cut -f1))…"
+  up="$(gemini_upload "$media")" || { ui_err "upload failed (key/quota/network)."; return 1; }
+  ui_kv "gemini" "song check + lyrics…"
+  local furi
+  furi="$(cut -d'|' -f2 <<<"$up")"
+  reply="$(gemini_gen "$furi" "${up##*|}" <<<"You get a video/audio file. The user wants lyrics in: '${userlang}' (may contain typos — normalize to a real language yourself). If this is primarily a song/music: first line exactly LANG=<normalized language name>, blank line, then the FULL lyrics in that language (translate if the song is in another language; keep verse structure, no timestamps). If it is NOT a song: reply with exactly the single word NOTSONG and nothing else." 2>/dev/null)"
+  gemini_rm "${up%%|*}"
+  if [[ "$reply" == "ERR:"* ]]; then ui_warn "Gemini call failed. ${reply#ERR:}"; return 1; fi
+  if [[ "$(echo "$reply" | head -n 1 | tr -d ' \r')" == "NOTSONG" ]]; then return 2; fi
+  lang="$(echo "$reply" | head -n 1 | sed -e 's/^LANG=//' | tr -d '\r' | head -c 40)"
+  body="$(echo "$reply" | tail -n +2 | sed -e '1{/^$/d}')"
+  [[ -z "$body" ]] && { ui_warn "empty lyrics reply."; return 1; }
+  { echo "Lyrics — $stem"; echo "Language: ${lang:-$userlang}"; echo ""; echo "$body"; } > "$out"
+  ui_ok "lyrics [${lang:-$userlang}]: $(basename -- "$out") ($(du -h "$out" | cut -f1))"
+  return 0
+}
+
+# translate an .srt to free-text language. $1=srt $2=user text. 0=saved.
+gemini_translate() {
+  local srt="$1" userlang="$2" dir stem txt reply code body out
+  dir="$(dirname -- "$srt")"
+  stem="$(basename -- "$srt")"; stem="${stem%.*}"; stem="${stem%.*}"  # strip .en.srt
+  txt="$(cat -- "$srt")"
+  [[ -z "$txt" ]] && { ui_warn "subtitle file empty."; return 1; }
+  ui_kv "gemini" "translating $(basename -- "$srt")…"
+  reply="$(head -c 15000 -- "$srt" | gemini_textgen "Translate these subtitles to '${userlang}' (the name may contain typos — normalize it yourself). Keep numbering and timestamps byte-identical, translate ONLY the text lines. SRT format, nothing else. Very first line of your reply must be exactly LANG=<iso-639-1 code of the target language>. Subtitles:" 2>/dev/null)"
+  if [[ "$reply" == "ERR:"* ]]; then ui_warn "Gemini call failed. ${reply#ERR:}"; return 1; fi
+  code="$(echo "$reply" | head -n 1 | sed -e 's/^LANG=//' | tr -d ' \r' | head -c 8)"
+  [[ "$code" =~ ^[a-z][a-z]$ ]] || code="translated"
+  body="$(echo "$reply" | tail -n +2 | sed -e '1{/^$/d}')"
+  if ! grep -q -- '-->' <<<"$body"; then ui_warn "bad translation reply (no timestamps)."; return 1; fi
+  out="$dir/${stem}.${code}.srt"
+  printf '%s\n' "$body" > "$out"
+  ui_ok "translated [$code]: $(basename -- "$out") ($(du -h "$out" | cut -f1))"
+  return 0
+}
+
+offer_gemini() {
+  # interactive Gemini step: song->lyrics (free-text language, typos ok),
+  # video->translate subs. Only fresh downloads, tty, key present.
+  local u="$1"
+  if [[ $NO_ASK -eq 1 || ! -t 0 || "${FRESH:-0}" -eq 0 ]]; then return 0; fi
+  if [[ -z "${GEMINI_API_KEY:-}" ]]; then
+    echo "  ${C_DIM}Gemini skipped (no key in ~/.config/tdl/gemini.key)${C_RESET}"
+    return 0
+  fi
+  local ans=""
+  read -rp "  ✦ Gemini? (song lyrics / translate subs) [y/N]: " ans || true
+  [[ "$ans" =~ ^[Yy] ]] || return 0
+  local media
+  media="$(newest_media)"
+  if [[ -z "$media" ]]; then ui_warn "no media to send."; return 0; fi
+  local lang lr=0
+  read -rp "  lyrics/subtitles in which language? (type freely): " lang || true
+  [[ -z "$lang" ]] && { echo "  skipped."; return 0; }
+  echo ""
+  gemini_lyrics "$media" "$lang" || lr=$?
+  if [[ $lr -eq 0 ]]; then BUNDLE_DONE=1; return 0; fi
+  if [[ $lr -eq 2 ]]; then
+    echo "  not a song."
+    local srt
+    srt="$(newest_subs)"
+    if [[ -n "$srt" ]]; then
+      if gemini_translate "$srt" "$lang"; then BUNDLE_DONE=1; fi
+    else
+      echo "  no subtitles to translate (Whisper path: ${C_CYAN}tdl --transcript${C_RESET})."
+    fi
+  fi
+  return 0
+}
+
+offer_transcript_audio() {
+  # called AFTER quality + successful video/audio download.
+  # Subtitles are handled pre-download (integrate prompt); here: audio copy
+  # (+ separate-file transcript only when --transcript flag was given).
+  local u="$1" mode="$2"
+  if [[ "$mode" == "list" || "$mode" == "page" || "$mode" == "file" ]]; then return 0; fi
+  if ! is_extractor_url "$u" && ! is_insta_url "$u"; then return 0; fi
+  local want_audio=$WITH_AUDIO want_tr=$WITH_TRANSCRIPT
+  if [[ $NO_ASK -eq 0 && -t 0 ]]; then
+    local ans=""
+    if [[ "$mode" != "audio" && $want_audio -eq 0 ]]; then
+      read -rp "  + audio file (.$AUDIO_FMT)? [y/N]: " ans || true
+      if [[ "$ans" =~ ^[Yy] ]]; then want_audio=1; fi
+    fi
+  fi
+  if [[ $want_audio -eq 1 && "$mode" != "audio" ]]; then
+    echo ""
+    save_audio_copy "$u" || ui_warn "audio copy failed."
+  fi
+  if [[ $want_tr -eq 1 ]]; then
+    echo ""
+    fetch_transcript "$u" || ui_warn "no captions — try Whisper/youte-talk."
+  fi
+  if [[ $want_audio -eq 1 || $want_tr -eq 1 ]]; then BUNDLE_DONE=1; fi
+}
+
+hive_shortcode() {
+  # prints shortcode or nothing
+  echo "$1" | sed -nE 's#.*instagram\.com/(reel|p|tv)/([^/?#&]+).*#\2#p'
+}
+
+instahive_download() {
+  local u="$1"
+  local shortcode
+  shortcode="$(hive_shortcode "$u")"
+  if [[ -z "$shortcode" ]]; then
+    echo "[tdl] --hive needs a post/reel URL: .../p/<code>/ or .../reel/<code>/ or .../tv/<code>/"
+    return 1
+  fi
+  if ! python3 -c "import instaloader" 2>/dev/null; then
+    echo "[tdl] instaloader missing. Install: pip3 install --break-system-packages instaloader"
+    echo "      (full InstaHive app: git clone https://github.com/imraj569/InstaHive ~/InstaHive)"
+    return 1
+  fi
+  local user="${HIVE_USER:-${INSTAHIVE_USER:-}}"
+  if [[ -z "$user" && -t 0 && $NO_ASK -eq 0 ]]; then
+    read -rp "Instagram username for --hive login: " user || true
+  fi
+  if [[ -z "$user" ]]; then
+    echo "[tdl] no username. Re-run: tdl --hive --hive-user YOURNAME $u"
+    echo "      (or export INSTAHIVE_USER=YOURNAME)"
+    return 1
+  fi
+  local sessdir="$HOME/.config/instahive"
+  mkdir -p "$sessdir"
+  echo "[tdl] InstaHive engine (instaloader) → $DIR"
+  ui_kv "post" "$shortcode"
+  ui_kv "user" "$user"
+  echo ""
+  HIVE_TMPDIR="$(mktemp -d)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$HIVE_TMPDIR'" RETURN
+  local hive_before=""
+  hive_before="$(mktemp)"
+  list_files > "$hive_before"
+  local pass="${INSTAHIVE_PASSWORD:-}"
+  if [[ -z "$pass" && ! -f "$sessdir/session-$user" && -t 0 ]]; then
+    read -rsp "Instagram password for $user (blank = use saved session): " pass; echo ""
+  fi
+  python3 - "$u" "$shortcode" "$user" "$sessdir/session-$user" "$HIVE_TMPDIR" "$DIR" "$pass" <<'PY'
+import os, sys, shutil, glob
+url, shortcode, user, sess, tmpdir, destdir, password = sys.argv[1:8]
+import instaloader
+L = instaloader.Instaloader(
+    download_video_thumbnails=False, download_geotags=False,
+    download_comments=False, save_metadata=False,
+    post_metadata_txt_pattern="", filename_pattern="{shortcode}",
+    dirname_pattern=tmpdir,
+)
+loaded = False
+try:
+    L.load_session_from_file(user, sess)
+    print("[hive] logged in with saved session.")
+    loaded = True
+except Exception:
+    pass
+if not loaded:
+    if not password:
+        print("[hive] no saved session and no password.")
+        print("       login once: tdl --hive --hive-user %s %s" % (user, url))
+        print("       or set INSTAHIVE_PASSWORD (2FA/checkpoint: approve in browser first).")
+        sys.exit(3)
+    try:
+        L.login(user, password)
+        L.save_session_to_file(sess)
+        print("[hive] login ok, session saved.")
+    except Exception as e:
+        print("[hive] login failed: %s" % e)
+        sys.exit(4)
+try:
+    post = instaloader.Post.from_shortcode(L.context, shortcode)
+except Exception as e:
+    print("[hive] bad/removed post or rate-limited: %s" % e)
+    sys.exit(5)
+owner = post.owner_username
+L.download_post(post, target="")
+files = [f for f in glob.glob(os.path.join(tmpdir, "*"))
+         if os.path.isfile(f) and f.endswith((".mp4", ".jpg", ".jpeg", ".png", ".webp"))
+         and shortcode in os.path.basename(f)]
+if not files:
+    print("[hive] media file not found (deleted/private?).")
+    sys.exit(6)
+n = 0
+for src in sorted(files):
+    ext = os.path.splitext(src)[1]
+    base = "%s_%s%s" % (owner, shortcode, ext)
+    dst = os.path.join(destdir, base)
+    i = 1
+    while os.path.exists(dst):
+        dst = os.path.join(destdir, "%s_%s_%d%s" % (owner, shortcode, i, ext))
+        i += 1
+    shutil.move(src, dst)
+    print("[hive] saved: %s" % dst)
+    n += 1
+print("[hive] done: %d file(s) in %s" % (n, destdir))
+PY
+  local hrc=$?
+  rm -rf "$HIVE_TMPDIR"
+  trap - RETURN
+  if [[ $hrc -eq 0 ]]; then
+    echo ""
+    bundle_new_files "$hive_before" || true
+  fi
+  rm -f "$hive_before"
+  offer_play
+  return $hrc
+}
+
+have_player() { command -v mpv >/dev/null 2>&1 || command -v vlc >/dev/null 2>&1 || command -v ffplay >/dev/null 2>&1; }
+
+newest_media() {
+  # maxdepth 2: bundle folders live one level down (Caption [id]/file.mp4)
+  find "$DIR" -maxdepth 2 -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.webm' -o -iname '*.mov' -o -iname '*.avi' -o -iname '*.m4v' -o -iname '*.mp3' -o -iname '*.m4a' -o -iname '*.ogg' -o -iname '*.opus' -o -iname '*.wav' -o -iname '*.flac' \) -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2-
+}
+
+newest_mtime() {
+  find "$DIR" -maxdepth 1 -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -n 1
+}
+
+newest_audio() {
+  find "$DIR" -maxdepth 1 -type f \( -iname '*.mp3' -o -iname '*.m4a' -o -iname '*.ogg' -o -iname '*.opus' -o -iname '*.wav' -o -iname '*.flac' -o -iname '*.aac' \) -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2-
+}
+
+newest_subs() {
+  find "$DIR" -maxdepth 1 -type f \( -iname '*.srt' -o -iname '*.vtt' -o -iname '*.lrc' -o -iname '*.ass' \) -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2-
+}
+
+newest_text() {
+  find "$DIR" -maxdepth 1 -type f -iname '*.txt' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2-
+}
+
+list_files() { find "$DIR" -maxdepth 1 -type f -printf '%p\n' 2>/dev/null | sort; }
+
+sanitize_name() {
+  local s
+  s="$(echo "$1" | tr '/\\' '__' | tr -d ':*?"<>|' | sed -e 's/^[ .]*//' -e 's/[ .]*$//' | head -c 180)"
+  [[ -z "$s" ]] && s="untitled"
+  echo "$s"
+}
+
+bundle_new_files() {
+  # one "YYYY-MM-DD Caption [id]/" folder per video: reuses the existing
+  # bundle folder when present, else creates it; gathers this run's new
+  # files PLUS same-stem stragglers (loose mp4 from an earlier run etc).
+  # $1 = before-list file. No-op (return 1) when nothing to gather.
+  local before_list="$1" after_list newfiles
+  after_list="$(mktemp)"
+  list_files > "$after_list"
+  newfiles="$(comm -13 "$before_list" "$after_list")"
+  rm -f "$after_list"
+  local v
+  v="$(find "$DIR" -maxdepth 2 -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.webm' -o -iname '*.mov' -o -iname '*.avi' -o -iname '*.m4v' \) -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2-)"
+  local stem folder
+  if [[ -z "$v" ]]; then
+    [[ -z "$newfiles" ]] && return 1
+    v="$(echo "$newfiles" | head -n 1)"
+  fi
+  if [[ "$v" == "$DIR"/*/* ]]; then
+    folder="$(dirname -- "$v")"  # already bundled -> reuse it
+  else
+    stem="$(basename -- "$v")"; stem="${stem%.*}"
+    folder="$DIR/$(date +%F) $(sanitize_name "$stem")"  # date first = newest-first
+    mkdir -p "$folder"
+  fi
+  [[ -z "$folder" ]] && return 1
+  local moved=0 f
+  stem="$(basename -- "$v")"; stem="${stem%.*}"
+  while IFS= read -r f; do
+    [[ -n "$f" && "$f" != "$folder"/* ]] && { mv -- "$f" "$folder/" 2>/dev/null && moved=$((moved+1)); }
+  done <<<"$newfiles"
+  # same-caption stragglers (quoted $stem = literal, * = glob)
+  for f in "$DIR"/*; do
+    [[ -f "$f" ]] || continue
+    case "$(basename -- "$f")" in
+      "$stem"*) mv -- "$f" "$folder/" 2>/dev/null && moved=$((moved+1)) ;;
+    esac
+  done
+  [[ $moved -eq 0 ]] && { rmdir "$folder" 2>/dev/null; return 1; }
+  ui_ok "bundle → $folder/"
+  ls -lh "$folder" | head -n 12
+  return 0
+}
+
+play_local() {
+  local f
+  f="$(newest_media)"
+  if [[ -z "$f" ]]; then ui_warn "nothing playable in $DIR"; return 1; fi
+  ui_kv "play" "$(basename -- "$f")"
+  if [[ -n "${TDL_DRYRUN:-}" ]]; then echo "  [dryrun] local file: $f"; return 0; fi
+  if command -v mpv >/dev/null 2>&1; then mpv -- "$f"
+  elif command -v vlc >/dev/null 2>&1; then vlc --play-and-exit -- "$f"
+  else ffplay -autoexit -- "$f"; fi
+}
+
+play_stream() {
+  # play URL right here, nothing saved. $1=url $2=video|audio
+  local u="$1" pmode="${2:-video}"
+  if ! have_player; then
+    ui_err "no player found. Install: sudo apt install mpv -y  (vlc/ffplay also work)"
+    return 1
+  fi
+  local vf
+  if [[ "$pmode" == "audio" ]]; then vf="bestaudio/best"
+  else vf="$(video_format_for "${QUALITY:-best}" "${AUDIO_LANG:-}")"; fi
+  ui_kv "play" "$pmode${QUALITY:+ ≤$QUALITY}${AUDIO_LANG:+ · $AUDIO_LANG} · nothing saved · q quits player"
+  [[ $VERBOSE -eq 0 ]] || ui_kv "fmt" "$vf"
+  if [[ -n "${TDL_DRYRUN:-}" ]]; then
+    echo "  [dryrun] chain mpv -> vlc -> ffplay"
+    echo "  [dryrun] mpv format: $vf"
+    return 0
+  fi
+  local RC=0
+  if command -v mpv >/dev/null 2>&1; then
+    local ALANG=()
+    [[ -n "${AUDIO_LANG:-}" ]] && ALANG=(--alang="$AUDIO_LANG")
+    if [[ "$pmode" == "audio" ]]; then mpv --no-video --ytdl-format="$vf" "${ALANG[@]}" -- "$u" || RC=$?
+    else mpv --ytdl-format="$vf" "${ALANG[@]}" -- "$u" || RC=$?; fi
+  elif command -v vlc >/dev/null 2>&1; then
+    vlc --play-and-exit -- "$u" || RC=$?
+  else
+    local B=() su=""
+    mapfile -t B < <(base_yt_args)
+    if [[ "$pmode" == "audio" ]]; then
+      su="$(yt-dlp --quiet --no-warnings -g -f "bestaudio/best" "${B[@]}" -- "$u" 2>/dev/null | head -n 1)"
+      [[ -n "$su" ]] && ffplay -nodisp -autoexit -- "$su" || RC=$?
+    else
+      su="$(yt-dlp --quiet --no-warnings -g -f "best" "${B[@]}" -- "$u" 2>/dev/null | head -n 1)"
+      [[ -n "$su" ]] && ffplay -autoexit -- "$su" || RC=$?
+    fi
+  fi
+  [[ $RC -eq 0 ]] || ui_err "playback failed (code $RC) — private video? add: --cookies-from-browser chrome"
+  return $RC
+}
+
+offer_play() {
+  # after a successful download: offer to play the file here
+  if [[ $NO_ASK -eq 1 || ! -t 0 || "${TDL_OFFER_PLAY:-1}" -eq 0 ]]; then return 0; fi
+  have_player || return 0
+  local ans=""
+  read -rp "  ▶ play here? [y/N]: " ans || true
+  if [[ "$ans" =~ ^[Yy] ]]; then echo ""; play_local; fi
+}
+
+extractor_download() {
+  local u="$1" mode="$2"
+  if ! command -v yt-dlp >/dev/null 2>&1; then
+    ui_warn "yt-dlp missing — direct mode only (sudo apt install yt-dlp ffmpeg aria2 -y)"
+    direct_download "$u"; return $?
+  fi
+  local ARGS=()
+  # Instagram carousels = playlists. YT playlists usually unwanted.
+  # NOTE: never add --allow-unplayable-formats here: yt-dlp then REFUSES
+  # all merging ("to prevent data corruption") -> silent video + orphan audio.
+  if is_insta_url "$u"; then
+    ARGS+=(--yes-playlist)
+  else
+    ARGS+=(--no-playlist)
+  fi
+  ARGS+=(--no-mtime --geo-bypass --add-metadata)
+  ARGS+=("${COOKIES_ARGS[@]}")
+  # enable node for YouTube JS challenge (deno default often missing)
+  if command -v node >/dev/null 2>&1; then ARGS+=(--js-runtimes node); fi
+  if command -v deno >/dev/null 2>&1; then ARGS+=(--js-runtimes deno); fi
+  # NOTE: do NOT use aria2c as yt-dlp external downloader for YouTube/etc.
+  # googlevideo URLs 403 with aria2c (wrong headers). Native is reliable.
+  # aria2c is still used for direct file links in direct_download().
+  ARGS+=(-N 8 --retries 10 --fragment-retries 10 --concurrent-fragments 4)
+  if [[ $VERBOSE -eq 0 ]]; then ARGS+=(--quiet --no-warnings --progress --color always); fi
+  # --embed-subs: mux desired-language subs INTO the mp4 (needs ffmpeg)
+  local SUB_ARGS=()
+  if [[ $EMBED_SUBS -eq 1 ]]; then
+    if ! command -v ffmpeg >/dev/null 2>&1; then
+      ui_warn "--embed-subs needs ffmpeg — skipping embed (separate .srt still available via --transcript)"
+    else
+      SUB_ARGS=(--write-subs --write-auto-subs --sub-langs "$(transcript_langs_for "${TRANSCRIPT_LANGS:-en}")" --embed-subs --convert-subs srt)
+    fi
+  fi
+
+  cd "$DIR" || exit 1
+  local RC=0
+  if [[ "$mode" == "list" ]]; then
+    ui_kv "list" "formats (then: tdl -f CODE URL)"
+    yt-dlp -F "${COOKIES_ARGS[@]}" -- "$u" || RC=$?
+    rm -f "$before_list"
+    return $RC
+  fi
+  # same caption stem for every quality -> yt-dlp silently skips when the
+  # file already exists. Snapshot first so we can say so instead of "✔ done".
+  local before=""
+  before="$(newest_mtime)"
+  local before_list=""
+  before_list="$(mktemp)"
+  list_files > "$before_list"
+  if [[ -n "$FORMAT_CODE" ]]; then
+    ui_kv "get" "format $FORMAT_CODE${SUB_ARGS:+ +subs}"
+    # video-only code (e.g. dash-…v)? add best audio + merge, else silent mp4.
+    local FC="$FORMAT_CODE" FMERGE=() FAC=""
+    FAC="$(yt-dlp --quiet --no-warnings --skip-download --print "%(acodec)s" -f "$FORMAT_CODE" "${COOKIES_ARGS[@]}" -- "$u" 2>/dev/null | head -n 1)"
+    if [[ "$FAC" == "none" ]]; then
+      FC="$FORMAT_CODE+bestaudio/$FORMAT_CODE"; FMERGE=(--merge-output-format mp4)
+      ui_kv "get" "video-only code → +bestaudio merged (with sound)"
+    fi
+    if is_insta_url "$u"; then
+      retry_download "format $FORMAT_CODE" -- yt-dlp "${ARGS[@]}" "${SUB_ARGS[@]}" "${FMERGE[@]}" -f "$FC" -o "%(uploader)s_%(id)s_%(autonumber)s.%(ext)s" -- "$u" || RC=$?
+    else
+      retry_download "format $FORMAT_CODE" -- yt-dlp "${ARGS[@]}" "${SUB_ARGS[@]}" "${FMERGE[@]}" -f "$FC" --merge-output-format mp4 -o "%(title).200s [%(id)s].%(ext)s" -- "$u" || RC=$?
+    fi
+  elif [[ "$mode" == "audio" ]]; then
+    local aq
+    aq="$(audio_quality_for "$QUALITY")"
+    local AFMT_SEL=()
+    [[ -n "${AUDIO_LANG:-}" ]] && AFMT_SEL=(-f "bestaudio[language*=${AUDIO_LANG}]/bestaudio")
+    if command -v ffmpeg >/dev/null 2>&1; then
+      ui_kv "get" "audio .$AUDIO_FMT ${QUALITY:-best}${AUDIO_LANG:+ · track $AUDIO_LANG}"
+      retry_download "audio" -- yt-dlp "${ARGS[@]}" "${AFMT_SEL[@]}" -x --audio-format "$AUDIO_FMT" --audio-quality "$aq" -o "%(title).200s [%(id)s].%(ext)s" -- "$u" || RC=$?
+    else
+      ui_warn "ffmpeg missing, saving raw best audio"
+      if [[ ${#AFMT_SEL[@]} -gt 0 ]]; then
+        retry_download "audio" -- yt-dlp "${ARGS[@]}" "${AFMT_SEL[@]}" -o "%(title).200s [%(id)s].%(ext)s" -- "$u" || RC=$?
+      else
+        retry_download "audio" -- yt-dlp "${ARGS[@]}" -f "bestaudio/best" -o "%(title).200s [%(id)s].%(ext)s" -- "$u" || RC=$?
+      fi
+    fi
+  else
+    # video / insta / auto-video
+    local vf
+    vf="$(video_format_for "${QUALITY:-best}" "${AUDIO_LANG:-}")"
+    if is_insta_url "$u"; then
+      if [[ -z "$QUALITY" || "$QUALITY" == "best" ]]; then
+        ui_kv "get" "instagram best (images original)${SUB_ARGS:+ +subs}${AUDIO_LANG:+ · $AUDIO_LANG}"
+        retry_download "video" -- yt-dlp "${ARGS[@]}" "${SUB_ARGS[@]}" -f "bv*+ba/b/best" --merge-output-format mp4 -o "%(uploader)s_%(id)s_%(autonumber)s.%(ext)s" -- "$u" || RC=$?
+      else
+        ui_kv "get" "instagram ≤$QUALITY${SUB_ARGS:+ +subs}${AUDIO_LANG:+ · $AUDIO_LANG}"
+        retry_download "video" -- yt-dlp "${ARGS[@]}" "${SUB_ARGS[@]}" -f "$vf" --merge-output-format mp4 -o "%(uploader)s_%(id)s_%(autonumber)s.%(ext)s" -- "$u" || RC=$?
+      fi
+    else
+      ui_kv "get" "video ${QUALITY:-best}${SUB_ARGS:+ +subs}${AUDIO_LANG:+ · track $AUDIO_LANG}"
+      [[ $VERBOSE -eq 1 ]] && ui_kv "fmt" "$vf"
+      retry_download "video" -- yt-dlp "${ARGS[@]}" "${SUB_ARGS[@]}" -f "$vf" --merge-output-format mp4 -o "%(title).200s [%(id)s].%(ext)s" -- "$u" || RC=$?
+    fi
+  fi
+  echo ""
+  # embed mode: a sub-track 429 fails yt-dlp even when the mp4 is fine.
+  # Video on disk = partial success: keep going (extras re-try subs cleanly).
+  if [[ $RC -ne 0 && $EMBED_SUBS -eq 1 ]]; then
+    local emb_after=""
+    emb_after="$(newest_mtime)"
+    if [[ "$before" != "$emb_after" ]]; then
+      ui_warn "video saved, but some subtitle tracks failed (rate-limit) — continuing."
+      RC=0
+    fi
+  fi
+  if [[ $RC -eq 0 ]]; then
+    local after=""
+    after="$(newest_mtime)"
+    FRESH=0
+    if [[ -n "$before" && "$before" == "$after" ]]; then
+      ui_warn "nothing new — already on disk under this caption, skipped."
+      echo "  want another quality? delete the old file first, then re-run."
+    else
+      ui_ok "done in $DIR:"
+      FRESH=1
+    fi
+    ls -lhtp | grep -v '/$' | head -n 6
+    offer_transcript_audio "$u" "$mode"
+    verify_embed "$u"
+    if [[ -n "${LYRICS_LANG:-}" ]]; then
+      echo ""
+      _glm="$(newest_media)"
+      if [[ -n "$_glm" ]]; then
+        _glr=0; gemini_lyrics "$_glm" "$LYRICS_LANG" || _glr=$?
+        if [[ $_glr -eq 0 ]]; then BUNDLE_DONE=1
+        elif [[ $_glr -eq 2 ]]; then ui_warn "not a song — lyrics skipped."; fi
+      else ui_warn "no media for lyrics."; fi
+    fi
+    if [[ -n "${TRANS_LANG:-}" ]]; then
+      echo ""
+      _gts="$(newest_subs)"
+      if [[ -z "$_gts" ]]; then
+        echo "  no subtitles yet — fetching first…"
+        WITH_TRANSCRIPT=1
+        fetch_transcript "$u" || true
+        _gts="$(newest_subs)"
+      fi
+      if [[ -n "$_gts" ]]; then
+        if gemini_translate "$_gts" "$TRANS_LANG"; then BUNDLE_DONE=1; fi
+      else ui_warn "no subtitles to translate."; fi
+    fi
+    offer_gemini "$u"
+    # every video/audio run lands in its dated caption folder (no-op if nothing new)
+    echo ""
+    bundle_new_files "$before_list" || true
+    rm -f "$before_list"
+    offer_play
+  else
+    ui_err "failed (code $RC)"
+    if is_insta_url "$u"; then
+      echo "  private? ${C_CYAN}tdl --cookies-from-browser chrome -i $(short_url "$u")${C_RESET}"
+      echo "  or login path: ${C_CYAN}tdl --hive $(short_url "$u")${C_RESET}"
+      if command -v gallery-dl >/dev/null 2>&1; then
+        echo "  trying gallery-dl fallback…"
+        gallery-dl -d "$DIR" -- "$u" || true
+        rm -f "$before_list"
+        return 0
+      fi
+    elif is_extractor_url "$u"; then
+      if net_down; then
+        ui_err "no internet — DNS can't resolve anything right now."
+        echo "  check WiFi/VPN/mobile-data, then retry. tdl itself is fine."
+      else
+      if [[ -n "${AUDIO_LANG:-}" ]]; then
+        echo "  no '${AUDIO_LANG}' audio track on this video (codes differ per video)."
+        echo "  list tracks: ${C_CYAN}tdl -l $(short_url "$u")${C_RESET}  (LANGUAGE column, try full code like es-US)"
+        echo "  or original track: same command without ${C_CYAN}--audio-lang${C_RESET}"
+      fi
+      echo "  1. update: ${C_CYAN}tdl --update${C_RESET}"
+      echo "  2. still 403? ${C_CYAN}tdl --cookies-from-browser chrome $(short_url "$u")${C_RESET}"
+      echo "  3. need full logs? re-run with ${C_CYAN}-V${C_RESET}"
+      echo "  (no direct fallback — that would just save watch-page HTML)"
+      fi
+    else
+      echo "  login post? ${C_CYAN}tdl --cookies-from-browser chrome $(short_url "$u")${C_RESET}"
+      echo "  trying direct fallback…"
+      if ! direct_download "$u"; then
+        echo ""
+        echo "  site link instead of file link? ${C_CYAN}tdl --page $(short_url "$u")${C_RESET}"
+      fi
+    fi
+  fi
+  rm -f "$before_list"
+  return $RC
+}
+
+# ---- routing ----
+if [[ "$MODE" == "file" ]]; then
+  # old tdl: direct link straight to disk, no menus, no extras
+  TDL_OFFER_PLAY=0 direct_download "$URL"; exit $?
+fi
+if [[ "$MODE" == "page" ]]; then
+  scrape_page "$URL"; exit $?
+fi
+# bulk download routing (function now defined above)
+if [[ $LINKSITE_BULK -eq 1 && ${#BULK_LINKS[@]} -gt 0 ]]; then
+  linksite_download ""; exit $?
+fi
+if [[ $GENERIC_BULK -eq 1 && ${#BULK_LINKS[@]} -gt 0 ]]; then
+  # generic bulk download: YouTube / Instagram (every mode except "files")
+  # 1) ask playlist name already done in menu → BULK_PLAYLIST_NAME
+  # 2) download all videos into bulk/<playlist-name>/ (NO_ASK to skip per-download extras)
+  gb_success=0; gb_fail=0; gb_i=0
+  gb_total=${#BULK_LINKS[@]}
+  gb_bundle_dir=""
+  # CLI --bulk skips the menu → default playlist name
+  [[ -z "$BULK_PLAYLIST_NAME" ]] && BULK_PLAYLIST_NAME="bulk-download"
+  echo ""
+  ui_head "generic bulk: $gb_total link(s)"
+  for gb_u in "${BULK_LINKS[@]}"; do
+    gb_i=$((gb_i+1))
+    echo ""
+    echo "══════════════════════════════════════════════════════════"
+    ui_kv "bulk" "link $gb_i / $gb_total"
+    ui_kv "link" "$(short_url "$gb_u")"
+    echo "══════════════════════════════════════════════════════════"
+    # set MODE based on URL type if not already set
+    if [[ "$MODE" == "auto" ]]; then
+      if is_insta_url "$gb_u"; then MODE="insta"; else MODE="video"; fi
+    fi
+    URL="$gb_u"
+    # resolve download dir (bulk/<playlist-name>/ under YouTube or Instagram)
+    resolve_dir
+    gb_bundle_dir="$DIR"
+    # skip per-download extras prompts during bulk loop
+    _saved_no_ask="$NO_ASK"; NO_ASK=1
+    extractor_download "$gb_u" "$MODE" || gb_fail=$((gb_fail+1))
+    NO_ASK="$_saved_no_ask"
+    gb_success=$((gb_success+1))
+    # reset MODE to auto so next link re-detects
+    MODE="auto"
+  done
+  echo ""
+  ui_kv "bulk downloaded" "$gb_success / $gb_total succeeded, $gb_fail failed"
+
+  # ---- post-download sub-options (asked once, applied to ALL) ----
+  if [[ $gb_success -gt 0 && -n "$gb_bundle_dir" && -d "$gb_bundle_dir" && -t 0 && $NO_ASK -eq 0 ]]; then
+    # collect all video files in the bulk bundle dir
+    mapfile -t gb_videos < <(find "$gb_bundle_dir" -maxdepth 2 -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.webm' -o -iname '*.mov' -o -iname '*.avi' -o -iname '*.m4v' \) -printf '%p\n' 2>/dev/null | sort)
+    if [[ ${#gb_videos[@]} -gt 0 ]]; then
+      echo ""
+      ui_head "bulk extras (apply to all $gb_success video(s))"
+
+      # Option 1: audio file
+      echo ""
+      read -rp "  + audio file (.mp3) for all videos? [y/N]: " gb_a || true
+      if [[ "$gb_a" =~ ^[Yy] ]]; then
+        for gb_v in "${gb_videos[@]}"; do
+          gb_vdir="$(dirname -- "$gb_v")"
+          gb_vbase="$(basename -- "$gb_v")"
+          gb_vstem="${gb_vbase%.*}"
+          gb_af="$gb_vdir/$gb_vstem.mp3"
+          if [[ -f "$gb_af" ]]; then
+            ui_warn "audio already exists: $(basename -- "$gb_af")"
+          else
+            ui_kv "extract" "$(basename -- "$gb_v")"
+            if command -v ffmpeg >/dev/null 2>&1; then
+              ffmpeg -y -i "$gb_v" -vn -ab 192k -ar 44100 -y "$gb_af" -loglevel error 2>&1 && \
+                ui_ok "audio: $(basename -- "$gb_af")" || \
+                ui_err "audio failed: $(basename -- "$gb_v")"
+            else
+              ui_err "ffmpeg missing — cannot extract audio"
+            fi
+          fi
+        done
+      fi
+
+      # Option 2: Gemini lyrics
+      echo ""
+      read -rp "  + Gemini lyrics for all videos? [y/N]: " gb_l || true
+      if [[ "$gb_l" =~ ^[Yy] ]]; then
+        read -rp "  lyrics language? (type freely): " gb_llang || true
+        [[ -z "$gb_llang" ]] && gb_llang="english"
+        for gb_v in "${gb_videos[@]}"; do
+          ui_kv "lyrics" "$(basename -- "$gb_v")"
+          gemini_lyrics "$gb_v" "$gb_llang" >/dev/null 2>&1 && \
+            ui_ok "lyrics saved" || ui_warn "lyrics skipped for $(basename -- "$gb_v")"
+        done
+      fi
+
+      # Option 3: transcript/captions
+      echo ""
+      read -rp "  + transcript/captions (.srt) for all videos? [y/N]: " gb_t || true
+      if [[ "$gb_t" =~ ^[Yy] ]]; then
+        read -rp "  transcript language? en/hi/hinglish/all [Enter=en]: " gb_tlang || true
+        [[ -z "$gb_tlang" ]] && gb_tlang="en"
+        for gb_i2 in "${!BULK_LINKS[@]}"; do
+          gb_u2="${BULK_LINKS[$gb_i2]}"
+          ui_kv "transcript" "$(short_url "$gb_u2")"
+          TRANSCRIPT_LANGS="$gb_tlang" WITH_TRANSCRIPT=1 fetch_transcript "$gb_u2" >/dev/null 2>&1 && \
+            ui_ok "transcript fetched" || ui_warn "transcript skipped for $(short_url "$gb_u2")"
+        done
+      fi
+
+      # Option 4: embed subtitles into mp4
+      echo ""
+      read -rp "  + embed subtitles into mp4 for all videos? [y/N]: " gb_e || true
+      if [[ "$gb_e" =~ ^[Yy] ]]; then
+        for gb_v in "${gb_videos[@]}"; do
+          gb_vdir="$(dirname -- "$gb_v")"
+          gb_vbase="$(basename -- "$gb_v")"
+          gb_vstem="${gb_vbase%.*}"
+          # look for .srt next to the video
+          gb_srt="$gb_vdir/$gb_vstem.srt"
+          if [[ ! -f "$gb_srt" ]]; then
+            # try any .srt in same folder
+            gb_srt="$(find "$gb_vdir" -maxdepth 1 -name '*.srt' -printf '%p\n' 2>/dev/null | head -n 1)"
+          fi
+          if [[ -z "$gb_srt" || ! -f "$gb_srt" ]]; then
+            ui_warn "no .srt found for $(basename -- "$gb_v") — skipping embed"
+            continue
+          fi
+          gb_tmp="$gb_vdir/.embed_$gb_vstem.mp4"
+          ui_kv "embed" "$(basename -- "$gb_v")"
+          if command -v ffmpeg >/dev/null 2>&1; then
+            ffmpeg -y -i "$gb_v" -i "$gb_srt" -c:v copy -c:a copy -c:s mov_text -map 0:v:0 -map 0:a:0? -map 1 -disposition:s:0 default "$gb_tmp" -loglevel error 2>&1 && \
+              mv -f "$gb_tmp" "$gb_v" && ui_ok "subs embedded" || \
+              { rm -f "$gb_tmp"; ui_err "embed failed: $(basename -- "$gb_v")"; }
+          else
+            ui_err "ffmpeg missing — cannot embed subs"
+          fi
+        done
+      fi
+    fi
+  fi
+
+  echo ""
+  ui_kv "bulk complete" "$gb_success / $gb_total downloaded, $gb_fail failed"
+  exit $([[ $gb_fail -eq 0 ]] && echo 0 || echo 1)
+fi
+if [[ "$MODE" == "receive" ]]; then
+  # scrape a link/anime/stream page for embedded video streams (m3u8/mp4/iframe)
+  # via HTTP server that receives download jobs from browser extension
+  linksite_receive_server; exit $?
+fi
+if [[ "$MODE" == "linksite" ]]; then
+  # scrape a link/anime/stream page for embedded video streams (m3u8/mp4/iframe)
+  linksite_download "$URL"; exit $?
+fi
+if [[ "$MODE" == "list" ]]; then
+  extractor_download "$URL" "list"; exit $?
+fi
+if [[ -n "$FORMAT_CODE" ]]; then
+  extractor_download "$URL" "$MODE"; exit $?
+fi
+
+# normalize: explicit -i behaves like video but with insta template
+if [[ "$MODE" == "hive" ]]; then
+  instahive_download "$URL"; exit $?
+fi
+if [[ "$MODE" == "play" ]]; then
+  play_stream "$URL" "video"; exit $?
+fi
+if [[ "$MODE" == "listen" ]]; then
+  play_stream "$URL" "audio"; exit $?
+fi
+if [[ "$MODE" == "insta" ]]; then
+  # -i -a combo? if AUDIO_FMT forced via pasted -a? keep simple: -i alone = video/images
+  # user can do: tdl -a -i URL? our flag parse allows MODE overwrite; support it:
+  # if last mode was insta but audio wanted, they should use -a. Detect: if AUDIO requested via extra?
+  extractor_download "$URL" "video"; exit $?
+fi
+
+if [[ "$MODE" == "audio" ]]; then
+  if is_direct_file "$URL" && ! is_extractor_url "$URL"; then
+    direct_download "$URL"; exit $?
+  fi
+  prompt_audio_quality
+  extractor_download "$URL" "audio"; exit $?
+fi
+
+if [[ "$MODE" == "video" ]]; then
+  if is_direct_file "$URL" && ! is_extractor_url "$URL"; then
+    direct_download "$URL"; exit $?
+  fi
+  prompt_video_quality
+  if [[ "$MODE" == "list" ]]; then extractor_download "$URL" "list"; exit $?; fi
+  prompt_subs
+  prompt_audio_track "$URL"
+  extractor_download "$URL" "video"; exit $?
+fi
+
+# MODE == auto
+if is_insta_url "$URL"; then
+  # images in post = original always; reel video = ask unless -q/-y
+  prompt_video_quality
+  if [[ "$MODE" == "list" ]]; then extractor_download "$URL" "list"; exit $?; fi
+  prompt_subs
+  prompt_audio_track "$URL"
+  extractor_download "$URL" "video"; exit $?
+elif is_extractor_url "$URL"; then
+  # could be audio-only site (soundcloud)? default video, but if soundcloud+auto ask type
+  if echo "$URL" | grep -qiE "(soundcloud\.com|mixcloud\.com|bandcamp\.com)"; then
+    if [[ $NO_ASK -eq 0 && -z "$QUALITY" && -t 0 ]]; then
+      echo "Audio site detected.  1) audio mp3 (default)  2) video/best"
+      read -rp "Pick [1-2/Enter]: " at || true
+      if [[ "${at:-1}" == "2" ]]; then
+        prompt_video_quality; prompt_subs; prompt_audio_track "$URL"; extractor_download "$URL" "video"; exit $?
+      else
+        prompt_audio_quality; extractor_download "$URL" "audio"; exit $?
+      fi
+    else
+      prompt_audio_quality; extractor_download "$URL" "audio"; exit $?
+    fi
+  fi
+  prompt_video_quality
+  if [[ "$MODE" == "list" ]]; then extractor_download "$URL" "list"; exit $?; fi
+  prompt_subs
+  prompt_audio_track "$URL"
+  extractor_download "$URL" "video"; exit $?
+elif is_direct_file "$URL"; then
+  direct_download "$URL"; exit $?
+else
+  if command -v yt-dlp >/dev/null 2>&1; then
+    [[ $VERBOSE -eq 1 ]] && echo "[tdl] auto: trying extractor first, fallback to direct..."
+    # ask quality only if it looks like a page, not a file
+    prompt_video_quality
+    if [[ "$MODE" == "list" ]]; then extractor_download "$URL" "list"; exit $?; fi
+    prompt_subs
+    extractor_download "$URL" "video"; exit $?
+  else
+    direct_download "$URL"; exit $?
+  fi
+fi
